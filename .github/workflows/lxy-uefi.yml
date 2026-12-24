@@ -101,8 +101,6 @@ jobs:
           done
           clang --version >/dev/null
           lld-link --version >/dev/null
-          llvm-lib --version >/dev/null
-          llvm-rc --version >/dev/null
           for t in clang lld-link llvm-lib llvm-rc llvm-nm nasm iasl dtc; do
             command -v "$t" >/dev/null || { echo "MISSING REQUIRED $t"; exit 1; }
           done
