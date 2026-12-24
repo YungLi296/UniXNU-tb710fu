@@ -88,13 +88,9 @@ jobs:
           mkdir -p /tmp/lld-bin
           ln -sfn /tmp/clang20/bin/lld-link /tmp/lld-bin/lld-link
           export PATH="/tmp/lld-bin:/usr/local/opt/llvm@20/bin:$PATH"
-          export DYLD_LIBRARY_PATH="/tmp/clang20/lib"
-          export DYLD_FALLBACK_LIBRARY_PATH="/tmp/clang20/lib:/usr/local/lib:/usr/lib"
           echo "/tmp/lld-bin" >> "$GITHUB_PATH"
           echo "/usr/local/opt/llvm@20/bin" >> "$GITHUB_PATH"
-          echo "DYLD_LIBRARY_PATH=/tmp/clang20/lib" >> "$GITHUB_ENV"
-          echo "DYLD_FALLBACK_LIBRARY_PATH=/tmp/clang20/lib:/usr/local/lib:/usr/lib" >> "$GITHUB_ENV"
-          /tmp/lld-bin/lld-link --version
+          env -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH /tmp/lld-bin/lld-link --version
           clang --version
           for t in clang lld-link llvm-lib llvm-rc llvm-nm nasm iasl dtc; do
             echo "TOOL $t -> $(command -v $t || echo MISSING)"
