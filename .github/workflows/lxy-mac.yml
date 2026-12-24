@@ -22,93 +22,7 @@ defaults:
     shell: bash
 
 jobs:
-  kernel:
-    runs-on: macos-26-intel
-    timeout-minutes: 90
-    steps:
-      - name: Check out branch
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - name: Check out pinned official framework
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: UniXNU/UniXNU
-          ref: 0c1bac3d51a3009dca1708b15a5198f4b43d057a
-          path: .work/UniXNU
-          persist-credentials: false
-      - name: Check out pinned Adreno740 reference
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: UniXNU/Adreno740
-          ref: fabdf173f4de125f4e5d09c961539658694e95f6
-          path: .work/Adreno740
-          persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
-        with:
-          python-version: '3.13'
-      - name: Validate macOS profile and source locks
-        run: python3 tools/ci_kernel.py configure
-      - name: Setup host tools (use preinstalled llvm@20, no LLVM build)
-        timeout-minutes: 15
-        run: |
-          set -euo pipefail
-          LLVM_BIN="$(brew --prefix llvm@20)/bin"
-          echo "$LLVM_BIN" >> "$GITHUB_PATH"
-          ln -sfn "$(brew --prefix llvm@20)" /usr/local/opt/llvm 2>/dev/null || true
-          export PATH="$LLVM_BIN:$PATH"
-          brew install dtc || true
-          if ! command -v unifdef >/dev/null; then
-            brew install unifdef
-            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
-          fi
-          which clang llvm-nm llvm-objcopy dtc || true
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
-          xcrun --sdk macosx --show-sdk-version
-      - name: Initialize pinned submodules
-        run: git -C .work/UniXNU submodule update --init --depth 1 -- kits/VerifiedRoot drivers/VirtioMmioBlock drivers/RamBlock drivers/AppleKeyStoreState drivers/SoftwareAES drivers/GopFramebuffer drivers/Adreno740 drivers/AdrenoMetal kits/ArmSmmu4K kits/AdrenoFirmware kits/AdrenoPM4
-      - name: Build native arm64e kernel
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          JOBS: '4'
-        run: python3 tools/ci_kernel.py native
-      - name: Strict prelink kernel
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: python3 tools/ci_kernel.py prelink
-      - name: Pack LZMA kernel and metadata
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import hashlib, lzma, pathlib, struct, json
-          root = pathlib.Path.cwd()
-          work = pathlib.Path((root / '.work/resolved-work.txt').read_text().strip())
-          data = (work / 'kernel/kernel.macho').read_bytes()
-          packed = bytearray(lzma.compress(data, format=lzma.FORMAT_ALONE, preset=4))
-          struct.pack_into('<Q', packed, 5, len(data))
-          out = root / '.work/lxy-dist'
-          out.mkdir(parents=True, exist_ok=True)
-          (out / 'kernel.macho.lzma').write_bytes(packed)
-          meta = {
-              'raw_bytes': len(data),
-              'raw_sha256': hashlib.sha256(data).hexdigest(),
-              'lzma_bytes': len(packed),
-              'lzma_sha256': hashlib.sha256(packed).hexdigest(),
-          }
-          (out / 'kernel-meta.json').write_text(json.dumps(meta, indent=2))
-          print(json.dumps(meta, indent=2))
-          PY
-      - name: Upload kernel release assets
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          gh release view lxy-artifacts --repo ${{ github.repository }} >/dev/null 2>&1 || gh release create lxy-artifacts --repo ${{ github.repository }} --title "LXY build artifacts" --notes "TB710FU build outputs" --target ${{ github.sha }}
-          gh release upload lxy-artifacts --repo ${{ github.repository }} .work/lxy-dist/kernel.macho.lzma .work/lxy-dist/kernel-meta.json --clobber
-
   uefi:
-    needs: kernel
     runs-on: macos-26-intel
     timeout-minutes: 60
     steps:
@@ -141,9 +55,8 @@ jobs:
           set -euo pipefail
           LLVM_BIN="$(brew --prefix llvm@20)/bin"
           echo "$LLVM_BIN" >> "$GITHUB_PATH"
-          ln -sfn "$(brew --prefix llvm@20)" /usr/local/opt/llvm 2>/dev/null || true
           export PATH="$LLVM_BIN:$PATH"
-          brew install nasm acpica mtools dtc lld
+          brew install nasm acpica dtc lld
           LLD_BIN="$(brew --prefix lld)/bin"
           echo "$LLD_BIN" >> "$GITHUB_PATH"
           export PATH="$LLD_BIN:$PATH"
@@ -175,7 +88,6 @@ jobs:
           gh release upload lxy-artifacts --repo ${{ github.repository }} .work/lxy-boot/boot-unsigned.img --clobber
 
   seed:
-    needs: uefi
     runs-on: macos-26-intel
     timeout-minutes: 120
     steps:
