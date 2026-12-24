@@ -51,48 +51,53 @@ jobs:
           python-version: '3.13'
       - name: Check firmware patches
         run: python3 tools/ci_firmware.py check-patches --lzma
-      - name: Setup prebuilt lld/llvm tools (no source builds)
+      - name: Setup prebuilt lld/llvm tools (system tar, full dylib closure)
         timeout-minutes: 20
         run: |
           set -euo pipefail
           brew install nasm acpica dtc
           python3 -m pip install -q zstandard
           python3 - <<'PY'
-          import io, tarfile, urllib.request, zipfile, zstandard, os, pathlib
+          import io, pathlib, subprocess, tempfile, urllib.request, zipfile, zstandard
           dest = pathlib.Path('/tmp/clang20')
           dest.mkdir(parents=True, exist_ok=True)
           urls = [
               'https://conda.anaconda.org/conda-forge/osx-64/lld-20.1.8-hc570667_1.conda',
-              'https://conda.anaconda.org/conda-forge/osx-64/libllvm20-20.1.8-h56e7563_1.conda',
+              'https://conda.anaconda.org/conda-forge/osx-64/libllvm20-20.1.8-h148879a_2.conda',
+              'https://conda.anaconda.org/conda-forge/osx-64/libzlib-1.3.2-ha1762fc_4.conda',
+              'https://conda.anaconda.org/conda-forge/osx-64/zstd-1.6.0-h7710f1d_0.conda',
+              'https://conda.anaconda.org/conda-forge/osx-64/libxml2-2.14.6-h10ed765_4.conda',
+              'https://conda.anaconda.org/conda-forge/osx-64/libxml2-16-2.14.6-h80a421c_4.conda',
+              'https://conda.anaconda.org/conda-forge/osx-64/icu-79.1-py314h75928e5_0.conda',
+              'https://conda.anaconda.org/conda-forge/osx-64/libiconv-1.18-h4ae439b_3.conda',
+              'https://conda.anaconda.org/conda-forge/osx-64/liblzma-5.8.5-ha1762fc_0.conda',
               'https://conda.anaconda.org/conda-forge/osx-64/llvm-tools-20.1.8-h1637cdf_2.conda',
           ]
-          for url in urls:
-              print('fetching', url, flush=True)
-              raw = urllib.request.urlopen(url, timeout=120).read()
-              tmp = pathlib.Path('/tmp') / url.split('/')[-1]
-              tmp.write_bytes(raw)
-              with zipfile.ZipFile(tmp) as z:
-                  for n in z.namelist():
-                      if n.endswith('.tar.zst'):
-                          data = z.read(n)
-                          tdata = zstandard.ZstdDecompressor().decompress(data)
-                          with tarfile.open(fileobj=io.BytesIO(tdata), mode='r:') as tf:
-                              tf.extractall(dest, filter='data')
-              tmp.unlink()
-          print('bin has lld-link:', (dest / 'bin/lld-link').exists())
+          with tempfile.TemporaryDirectory() as td:
+              for i, url in enumerate(urls):
+                  print('fetching', url, flush=True)
+                  raw = urllib.request.urlopen(url, timeout=120).read()
+                  with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                      for n in z.namelist():
+                          if n.endswith('.tar.zst'):
+                              tdata = zstandard.ZstdDecompressor().decompress(z.read(n))
+                              tfile = pathlib.Path(td) / f'pkg-{i}.tar'
+                              tfile.write_bytes(tdata)
+                              subprocess.run(['tar', '-xf', str(tfile), '-C', str(dest)], check=True)
+          print('lld-link is file/symlink exists:', (dest / 'bin/lld-link').exists())
           PY
-          chmod -R u+rwX,go+rX /tmp/clang20
-          chmod +x /tmp/clang20/bin/* || true
-          LLVM20="/usr/local/opt/llvm@20/bin"
-          export PATH="/tmp/clang20/bin:$LLVM20:$PATH"
+          export PATH="/tmp/clang20/bin:/usr/local/opt/llvm@20/bin:$PATH"
+          export DYLD_LIBRARY_PATH="/tmp/clang20/lib"
+          export DYLD_FALLBACK_LIBRARY_PATH="/tmp/clang20/lib:/usr/local/lib:/usr/lib"
           echo "/tmp/clang20/bin" >> "$GITHUB_PATH"
-          echo "$LLVM20" >> "$GITHUB_PATH"
-          ls -l /tmp/clang20/lib/*.dylib | head -n 5
+          echo "/usr/local/opt/llvm@20/bin" >> "$GITHUB_PATH"
+          echo "DYLD_LIBRARY_PATH=/tmp/clang20/lib" >> "$GITHUB_ENV"
+          echo "DYLD_FALLBACK_LIBRARY_PATH=/tmp/clang20/lib:/usr/local/lib:/usr/lib" >> "$GITHUB_ENV"
+          ls -l /tmp/clang20/bin/lld-link /tmp/clang20/bin/llvm-lib /tmp/clang20/bin/llvm-rc
           /tmp/clang20/bin/lld-link --version
           /tmp/clang20/bin/llvm-lib --version
           /tmp/clang20/bin/llvm-rc --version
-          which clang || true
-          test -n "$(command -v clang)"
+          clang --version
           for t in clang lld-link llvm-lib llvm-rc llvm-nm nasm iasl dtc; do
             echo "TOOL $t -> $(command -v $t || echo MISSING)"
           done
