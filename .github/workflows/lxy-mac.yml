@@ -49,14 +49,20 @@ jobs:
           python-version: '3.13'
       - name: Validate macOS profile and source locks
         run: python3 tools/ci_kernel.py configure
-      - name: Install official host tools
+      - name: Install lightweight host tools (bottle only, no LLVM source build)
+        timeout-minutes: 10
         run: |
           set -euo pipefail
-          brew install llvm lld mtools dtc
+          brew install --force-bottle mtools dtc
+          LLVM_BIN="$(brew --prefix llvm@20)/bin"
+          echo "$LLVM_BIN" >> "$GITHUB_PATH"
+          ln -sfn "$(brew --prefix llvm@20)" /usr/local/opt/llvm 2>/dev/null || true
+          export PATH="$LLVM_BIN:$PATH"
           if ! command -v unifdef >/dev/null; then
-            brew install unifdef
+            brew install --force-bottle unifdef
             echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
           fi
+          which clang llvm-nm llvm-objcopy mcopy mdir dtc
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
           xcrun --sdk macosx --show-sdk-version
@@ -129,12 +135,19 @@ jobs:
           python-version: '3.13'
       - name: Check firmware patches
         run: python3 tools/ci_firmware.py check-patches --lzma
-      - name: Install official CLANGPDB host tools
+      - name: Install lightweight CLANGPDB host tools (bottle only)
+        timeout-minutes: 10
         run: |
           set -euo pipefail
-          brew install llvm lld mtools dtc nasm acpica
-          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+          brew install --force-bottle mtools dtc nasm acpica lld
+          LLVM_BIN="$(brew --prefix llvm@20)/bin"
+          LLD_BIN="$(brew --prefix lld)/bin"
+          echo "$LLVM_BIN" >> "$GITHUB_PATH"
+          echo "$LLD_BIN" >> "$GITHUB_PATH"
+          ln -sfn "$(brew --prefix llvm@20)" /usr/local/opt/llvm 2>/dev/null || true
+          ln -sfn "$(brew --prefix lld)" /usr/local/opt/lld 2>/dev/null || true
+          export PATH="$LLVM_BIN:$LLD_BIN:$PATH"
+          for t in clang lld-link llvm-lib llvm-rc llvm-nm nasm iasl mcopy dtc; do echo "tool $t: $(command -v $t || echo MISSING)"; done
       - name: Build 12GB LZMA firmware
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -190,7 +203,7 @@ jobs:
       - name: Install AEA key tool
         run: |
           set -euo pipefail
-          brew install blacktop/tap/ipsw
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install blacktop/tap/ipsw
           test -x /usr/bin/aea
           test -x /usr/bin/hdiutil
       - name: Build Data seed
