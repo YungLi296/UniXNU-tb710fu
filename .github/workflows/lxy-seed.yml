@@ -1,0 +1,71 @@
+name: LXY Seed only
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/lxy-seed.yml'
+      - '.seed-trigger'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+concurrency:
+  group: lxy-seed-only
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  seed:
+    runs-on: macos-26
+    timeout-minutes: 110
+    steps:
+      - name: Check out branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check out pinned official framework
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/UniXNU
+          ref: 0c1bac3d51a3009dca1708b15a5198f4b43d057a
+          path: .work/UniXNU
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.13'
+      - name: Prepare DarwinBoot and seed tool fixes
+        run: |
+          set -euo pipefail
+          git -C .work/UniXNU submodule update --init --depth 1 -- drivers/DarwinBoot
+          test -f .work/UniXNU/drivers/DarwinBoot/Test/packed_ramdisk.py
+          git -C .work/UniXNU fetch --depth 1 origin ce025d6bc87e550590aa1e972191d98a67fa17c5
+          git -C .work/UniXNU checkout ce025d6bc87e550590aa1e972191d98a67fa17c5 -- scripts/seed-data-grow.py
+      - name: Install AEA key tool
+        run: |
+          set -euo pipefail
+          brew install blacktop/tap/ipsw
+          test -x /usr/bin/aea
+          test -x /usr/bin/hdiutil
+      - name: Build Data seed
+        timeout-minutes: 50
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: "0xc1587bcc"
+          GH_TOKEN: ${{ github.token }}
+          DATA_USER: "lxy:LxxhOiG3u5Qq"
+        run: python3 tools/ci_userdata.py seed --data-gib 112 --data-user "$DATA_USER" --auto-login --data-seed-max-bytes 0
+      - name: Upload Data seed release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release view lxy-artifacts --repo ${{ github.repository }} >/dev/null 2>&1 || gh release create lxy-artifacts --repo ${{ github.repository }} --title "LXY build artifacts" --notes "TB710FU build outputs" --target ${{ github.sha }}
+          cp .work/artifacts/data.dbr .work/artifacts/data-seed.json .
+          gh release upload lxy-artifacts --repo ${{ github.repository }} data.dbr data-seed.json --clobber

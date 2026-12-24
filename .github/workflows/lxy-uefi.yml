@@ -1,0 +1,127 @@
+name: LXY UEFI only
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/lxy-uefi.yml'
+      - '.uefi-trigger'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+concurrency:
+  group: lxy-uefi-only
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  uefi:
+    runs-on: macos-26-intel
+    timeout-minutes: 60
+    steps:
+      - name: Check out branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check out pinned official framework
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/UniXNU
+          ref: 0c1bac3d51a3009dca1708b15a5198f4b43d057a
+          path: .work/UniXNU
+          persist-credentials: false
+      - name: Check out pinned uefi-sheng
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: 66421cb7bb5694843aec8de1ca3d1de4c20cca38
+          path: .work/uefi-sheng
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.13'
+      - name: Check firmware patches
+        run: python3 tools/ci_firmware.py check-patches --lzma
+      - name: Setup prebuilt lld/llvm tools (no source builds)
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          brew install nasm acpica dtc
+          python3 -m pip install -q zstandard
+          python3 - <<'PY'
+          import io, tarfile, urllib.request, zipfile, zstandard, os, pathlib
+          dest = pathlib.Path('/tmp/clang20')
+          dest.mkdir(parents=True, exist_ok=True)
+          urls = [
+              'https://conda.anaconda.org/conda-forge/osx-64/lld-20.1.8-hc570667_1.conda',
+              'https://conda.anaconda.org/conda-forge/osx-64/libllvm20-20.1.8-h56e7563_1.conda',
+              'https://conda.anaconda.org/conda-forge/osx-64/llvm-tools-20.1.8-h1637cdf_2.conda',
+          ]
+          for url in urls:
+              print('fetching', url, flush=True)
+              raw = urllib.request.urlopen(url, timeout=120).read()
+              tmp = pathlib.Path('/tmp') / url.split('/')[-1]
+              tmp.write_bytes(raw)
+              with zipfile.ZipFile(tmp) as z:
+                  for n in z.namelist():
+                      if n.endswith('.tar.zst'):
+                          data = z.read(n)
+                          tdata = zstandard.ZstdDecompressor().decompress(data)
+                          with tarfile.open(fileobj=io.BytesIO(tdata), mode='r:') as tf:
+                              tf.extractall(dest, filter='data')
+              tmp.unlink()
+          print('bin has lld-link:', (dest / 'bin/lld-link').exists())
+          PY
+          chmod -R u+rwX,go+rX /tmp/clang20
+          chmod +x /tmp/clang20/bin/* || true
+          LLVM20="/usr/local/opt/llvm@20/bin"
+          export PATH="/tmp/clang20/bin:$LLVM20:$PATH"
+          echo "/tmp/clang20/bin" >> "$GITHUB_PATH"
+          echo "$LLVM20" >> "$GITHUB_PATH"
+          ls -l /tmp/clang20/lib/*.dylib | head -n 5
+          /tmp/clang20/bin/lld-link --version
+          /tmp/clang20/bin/llvm-lib --version
+          /tmp/clang20/bin/llvm-rc --version
+          which clang || true
+          test -n "$(command -v clang)"
+          for t in clang lld-link llvm-lib llvm-rc llvm-nm nasm iasl dtc; do
+            echo "TOOL $t -> $(command -v $t || echo MISSING)"
+          done
+          for t in clang lld-link llvm-lib llvm-rc; do
+            command -v "$t" >/dev/null || { echo "MISSING REQUIRED $t"; exit 1; }
+          done
+      - name: Build 12GB LZMA firmware
+        timeout-minutes: 40
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tools/ci_firmware.py build --lzma --ram-gib 12
+      - name: Collect firmware evidence
+        if: always()
+        run: python3 tools/ci_firmware.py collect --ram-gib 12
+      - name: Upload UEFI FD release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release view lxy-artifacts --repo ${{ github.repository }} >/dev/null 2>&1 || gh release create lxy-artifacts --repo ${{ github.repository }} --title "LXY build artifacts" --notes "TB710FU build outputs" --target ${{ github.sha }}
+          gh release upload lxy-artifacts --repo ${{ github.repository }} .work/firmware-artifacts/12gb/SILICIUM_UEFI.fd --clobber
+      - name: Pack unsigned boot.img carrier (optional)
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          mkdir -p .work/lxy-boot
+          python3 .work/UniXNU/unixnu bootimg -D "$PWD" --os macos-27.3-26C5035r --uefi "$PWD/.work/uefi-sheng" --fd "$PWD/.work/firmware-artifacts/12gb/SILICIUM_UEFI.fd" --dtb "$PWD/assets/lxy-live.fdt" --ramdisk none -o "$PWD/.work/lxy-boot/boot-unsigned.img"
+      - name: Upload unsigned boot.img asset
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload lxy-artifacts --repo ${{ github.repository }} .work/lxy-boot/boot-unsigned.img --clobber
