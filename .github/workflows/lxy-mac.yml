@@ -9,7 +9,7 @@ permissions:
 
 concurrency:
   group: lxy-mac-build
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   HOMEBREW_NO_AUTO_UPDATE: 1
@@ -102,6 +102,7 @@ jobs:
           gh release upload lxy-artifacts --repo ${{ github.repository }} .work/lxy-dist/kernel.macho.lzma .work/lxy-dist/kernel-meta.json --clobber
 
   uefi:
+    needs: kernel
     runs-on: macos-26
     timeout-minutes: 60
     steps:
@@ -161,6 +162,7 @@ jobs:
           gh release upload lxy-artifacts --repo ${{ github.repository }} .work/lxy-boot/boot-unsigned.img --clobber
 
   seed:
+    needs: uefi
     runs-on: macos-26
     timeout-minutes: 120
     steps:
