@@ -1,0 +1,52 @@
+Subject: [PATCH] TB710FU: bypass NECP local-network drop policies by default
+
+On macOS 27 (26C5035r), when NESMPathControllerSession resets its
+networkprivacy policies (e.g. on app install), allowed apps can hit
+the default local-network DROP policy (EHOSTUNREACH / os error 65).
+Add net.necp.allow_local_network (default 1, RW sysctl) to skip
+NECP_KERNEL_POLICY_RESULT_DROP policies with
+NECP_KERNEL_POLICY_DROP_FLAG_LOCAL_NETWORK in socket and IP output checks.
+--- a/bsd/net/necp.c
++++ b/bsd/net/necp.c
+@@ -155,6 +155,7 @@
+ u_int32_t necp_pass_keepalives = 1; // 0=Off, 1=On
+ u_int32_t necp_pass_interpose = 1; // 0=Off, 1=On
+ u_int32_t necp_restrict_multicast = 1; // 0=Off, 1=On
++u_int32_t necp_allow_local_network = 1; // 0=Off, 1=Bypass local-network drop policies
+ u_int32_t necp_dedup_policies = 0; // 0=Off, 1=On
+ 
+ u_int32_t necp_drop_unentitled_order = 0;
+@@ -620,6 +621,7 @@
+ SYSCTL_NODE(_net, OID_AUTO, necp, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "NECP");
+ SYSCTL_INT(_net_necp, NECPCTL_DEDUP_POLICIES, dedup_policies, CTLFLAG_LOCKED | CTLFLAG_RW, &necp_dedup_policies, 0, "");
+ SYSCTL_INT(_net_necp, NECPCTL_RESTRICT_MULTICAST, restrict_multicast, CTLFLAG_LOCKED | CTLFLAG_RW, &necp_restrict_multicast, 0, "");
++SYSCTL_INT(_net_necp, OID_AUTO, allow_local_network, CTLFLAG_LOCKED | CTLFLAG_RW, &necp_allow_local_network, 0, "");
+ SYSCTL_INT(_net_necp, NECPCTL_PASS_LOOPBACK, pass_loopback, CTLFLAG_LOCKED | CTLFLAG_RW, &necp_pass_loopback, 0, "");
+ SYSCTL_INT(_net_necp, NECPCTL_PASS_KEEPALIVES, pass_keepalives, CTLFLAG_LOCKED | CTLFLAG_RW, &necp_pass_keepalives, 0, "");
+ SYSCTL_INT(_net_necp, NECPCTL_PASS_INTERPOSE, pass_interpose, CTLFLAG_LOCKED | CTLFLAG_RW, &necp_pass_interpose, 0, "");
+@@ -9135,6 +9137,12 @@
+     bool is_delegated,
+     struct socket *socket)
+ {
++	if (necp_allow_local_network &&
++	    kernel_policy->result == NECP_KERNEL_POLICY_RESULT_DROP &&
++	    (kernel_policy->result_parameter.drop_flags & NECP_KERNEL_POLICY_DROP_FLAG_LOCAL_NETWORK)) {
++		return FALSE;
++	}
++
+ 	if (!(kernel_policy->condition_mask & NECP_KERNEL_CONDITION_ALL_INTERFACES)) {
+ 		if (kernel_policy->condition_mask & NECP_KERNEL_CONDITION_BOUND_INTERFACE) {
+ 			u_int32_t cond_bound_interface_index = kernel_policy->cond_bound_interface ? kernel_policy->cond_bound_interface->if_index : 0;
+@@ -11002,6 +11010,12 @@
+ 	u_int32_t bound_interface_eflags = 0;
+ 	u_int32_t bound_interface_xflags = 0;
+ 
++	if (necp_allow_local_network &&
++	    kernel_policy->result == NECP_KERNEL_POLICY_RESULT_DROP &&
++	    (kernel_policy->result_parameter.drop_flags & NECP_KERNEL_POLICY_DROP_FLAG_LOCAL_NETWORK)) {
++		return FALSE;
++	}
++
+ 	if (!(kernel_policy->condition_mask & NECP_KERNEL_CONDITION_ALL_INTERFACES)) {
+ 		if (kernel_policy->condition_mask & NECP_KERNEL_CONDITION_BOUND_INTERFACE) {
+ 			u_int32_t cond_bound_interface_index = kernel_policy->cond_bound_interface ? kernel_policy->cond_bound_interface->if_index : 0;

@@ -1,0 +1,71 @@
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -36,13 +36,13 @@
+ }
+ 
+ constexpr const char *kRevisionAliasRtPre =
+-    "air-to-nir-v34-a750r3-up67-aliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++    "air-to-nir-v34-a750r3-up67-f16subnorm-aliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ constexpr const char *kRevisionNoAliasRtPre =
+-    "air-to-nir-v34-a750r3-up67-noaliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++    "air-to-nir-v34-a750r3-up67-f16subnorm-noaliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ constexpr const char *kRevisionAliasRtNoPre =
+-    "air-to-nir-v34-a750r3-up67-aliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++    "air-to-nir-v34-a750r3-up67-f16subnorm-aliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ constexpr const char *kRevisionNoAliasRtNoPre =
+-    "air-to-nir-v34-a750r3-up67-noaliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++    "air-to-nir-v34-a750r3-up67-f16subnorm-noaliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ 
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
+@@ -2217,6 +2217,50 @@
+     void *ir3_handle = nullptr;
+     void *ir3_safe_handle = nullptr;
+ #endif
++    // Adreno A750 FP16 ALU flushes subnormals (< 2^-14 ~= 6.1e-5) to +0.0 (FTZ),
++    // whereas Apple Silicon preserves IEEE-754 FP16 subnormals. Shaders that use
++    // tiny FP16 constants (e.g. WeatherUI droplets_fragment's half(0.0001) * half(0.04))
++    // underflow (inner - outer) to +0.0, turning rcp(inner - outer) into +Inf and
++    // saturate((d - outer) / (inner - outer)) into 1.0 across entire grid cells.
++    // Promote such shaders to FP32 while keeping all normal shaders on native FP16.
++    if (lopts.allow_fp16) {
++        const char *force_fp16 = std::getenv("NM_AIR_FORCE_FP16");
++        const bool force = force_fp16 && force_fp16[0] != '\0' && force_fp16[0] != '0';
++        if (!force) {
++            auto is_near_subnormal_f16 = [](uint64_t raw) -> bool {
++                const uint16_t mag = static_cast<uint16_t>(raw & 0x7FFFu);
++                return mag != 0u && mag < 0x1000u; // 0 < |x| < 2^-10 (~0.000977)
++            };
++            auto scan_consts = [&](const std::vector<nm::air::AirConstant> &cs) -> bool {
++                for (const auto &c : cs) {
++                    if (c.type_id >= mod.types.size()) continue;
++                    const auto &ty = mod.types[c.type_id];
++                    if (c.kind == nm::air::ValueKind::ConstFloat &&
++                        ty.kind == nm::air::TypeKind::Half) {
++                        if (is_near_subnormal_f16(c.int_val)) return true;
++                    } else if (c.kind == nm::air::ValueKind::ConstDataSeq &&
++                               ty.elem_type < mod.types.size() &&
++                               mod.types[ty.elem_type].kind == nm::air::TypeKind::Half) {
++                        for (uint64_t elem : c.data) {
++                            if (is_near_subnormal_f16(elem)) return true;
++                        }
++                    }
++                }
++                return false;
++            };
++            bool has_tiny_f16 = scan_consts(mod.constants);
++            for (const auto &fn : mod.functions) {
++                if (has_tiny_f16) break;
++                if (scan_consts(fn.local_constants)) {
++                    has_tiny_f16 = true;
++                }
++            }
++            if (has_tiny_f16) {
++                lopts.allow_fp16 = false;
++            }
++        }
++    }
++
+     nm::air::LoweringResult res = nm::air::compile_air_entry_to_ir3(
+         ir3_handle, compiler->chip_id, mod, *entry, lopts, ir3_safe_handle);
+ 

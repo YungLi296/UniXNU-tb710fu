@@ -1,0 +1,16 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -39835,9 +39835,10 @@
+                      requireCpuPtr:!ubwcNoCpuMap
+                            outInfo:&info
+                           outEpoch:&poolEpoch]) {
+-            // Zero backing pixels before resetting UBWC 4.0 flag plane to 0x1F so recycled
+-            // textures start clean transparent black with zero ghosting trails.
+-            if (info.cpu_ptr) {
++            // A private render target may reuse a mapped BO even with requireCpuPtr:NO.
++            // Skip its pixel clear but always reset the UBWC flags below.
++            const BOOL skipPoolZero = isPrivOrMem && ((desc.usage & MTLTextureUsageRenderTarget) != 0);
++            if (!skipPoolZero && info.cpu_ptr) {
+                 const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < ubwc.total_bo_bytes)
+                     ? info.size_bytes
+                     : ubwc.total_bo_bytes;
