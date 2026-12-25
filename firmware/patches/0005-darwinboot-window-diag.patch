@@ -1,0 +1,125 @@
+diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
+index f0f7650..37aec53 100644
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -488,6 +488,11 @@ RunEnd (EFI_MEMORY_DESCRIPTOR *Map, UINTN Size, UINTN Stride, UINT64 Start, UINT
+   return End;
+ }
+ 
++STATIC UINT64  mDiagStage = 0;
++STATIC UINT64  mDiagWin   = 0;
++STATIC UINT64  mDiagHead  = 0;
++STATIC UINT64  mDiagA     = 0;
++
+ // Large diagnostic text straight into the GOP framebuffer: the UEFI text console font is too small to
+ // photograph. 5x12 glyphs from DiagFont.h scaled 4x, white on a black box; wraps at the right edge.
+ #include "DiagFont.h"
+@@ -537,6 +542,42 @@ DiagDraw (CONST CHAR16 *Text, UINTN Row)
+   }
+ }
+ 
++STATIC
++VOID
++DrawFreeRuns (VOID)
++{
++  EFI_MEMORY_DESCRIPTOR  *Map;
++  EFI_MEMORY_DESCRIPTOR  *D;
++  UINTN                  Cap, Size, Key, Stride, Off, Row;
++  UINT64                 BestBytes, BestStart, CurBytes, CurStart, End;
++
++  Map = NULL; Cap = 0; Size = 0; Key = 0; Stride = 0;
++  Row = 4;
++  BestBytes = 0; BestStart = 0;
++  if (!EFI_ERROR (GetMap (&Map, &Cap, &Size, &Key, &Stride))) {
++    for (Off = 0; Off + Stride <= Size; Off += Stride) {
++      D = (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)Map + Off);
++      if ((D->Type == EfiConventionalMemory) && (D->NumberOfPages >= 0x1000) && (Row < 12)) {
++        CurStart = D->PhysicalStart;
++        End = RunEnd (Map, Size, Stride, CurStart, CurStart + EFI_PAGES_TO_SIZE (D->NumberOfPages));
++        CurBytes = End - CurStart;
++        if (CurBytes > BestBytes) { BestBytes = CurBytes; BestStart = CurStart; }
++        {
++          CHAR16 FLine[96];
++          UnicodeSPrint (FLine, sizeof (FLine), L"FREE %lx + %lx", CurStart, CurBytes);
++          DiagDraw (FLine, Row++);
++        }
++      }
++    }
++    FreePool (Map);
++  }
++  {
++    CHAR16 MLine[96];
++    UnicodeSPrint (MLine, sizeof (MLine), L"MAX FREE %lx @ %lx", BestBytes, BestStart);
++    DiagDraw (MLine, 2);
++  }
++}
++
+ STATIC
+ EFI_STATUS
+ AllocateWindow (KERNEL *Kernel, UINT64 WindowSize, EFI_PHYSICAL_ADDRESS *Address)
+@@ -877,6 +918,7 @@ Boot (
+   if (TreePath == NULL) { Status = EFI_OUT_OF_RESOURCES; goto Fail; }
+   CopyMem (TreePath, Request->KernelPath, Length);
+   StrCatS (TreePath, Length / sizeof (CHAR16) + 11, L".adt");
++  mDiagStage = 4;
+   Status = ReadFile (Root, TreePath, SIZE_16MB, &Tree, &TreeSize);
+   if (EFI_ERROR (Status)) { goto Fail; }
+   Offset = 0;
+@@ -905,6 +947,7 @@ Boot (
+   }
+   CopyMem (TreePath, Request->KernelPath, Length);
+   StrCatS (TreePath, Length / sizeof (CHAR16) + 11, L".trustcache");
++  mDiagStage = 5;
+   Status = ReadFile (Root, TreePath, SIZE_16MB, &TrustCaches, &TrustCacheSize);
+   if (EFI_ERROR (Status) && (Status != EFI_NOT_FOUND)) { goto Fail; }
+   if (TrustCaches != NULL) {
+@@ -923,6 +966,7 @@ Boot (
+   //
+   CopyMem (TreePath, Request->KernelPath, Length);
+   StrCatS (TreePath, Length / sizeof (CHAR16) + 11, L".gpuaddon");
++  mDiagStage = 6;
+   Status = ReadFile (Root, TreePath, SIZE_64MB, &Addon, &AddonSize);
+   if (EFI_ERROR (Status) && (Status != EFI_NOT_FOUND)) { goto Fail; }
+   if (Addon != NULL) {
+@@ -954,19 +998,25 @@ Boot (
+     Status = EFI_COMPROMISED_DATA;
+     goto Fail;
+   }
++  mDiagStage = 8;
+   Status = ReadBootVideo (Video);
+   if (EFI_ERROR (Status)) { goto Fail; }
+   RamdiskBytes = ALIGN_VALUE (KeepPacked ? Request->RamdiskSize : RamdiskExpandedSize, EFI_PAGE_SIZE);
++  mDiagStage = 9;
++  mDiagWin = WindowSize;
+   if (ExcludedOffset == MAX_UINTN) {
+     Status = AllocateWindow (&Kernel, WindowSize, &Address);
+     Allocated = WindowSize;
+   } else {
+     PlaceImage (BLOCK_SIZE + (Kernel.Base & (BLOCK_SIZE - 1)), &Kernel, TreeSize, RamdiskBytes, TrustCacheSize, AddonSize, PolicySize, &Layout);
+     HeadSize = ALIGN_VALUE (Layout.Used + DARWIN_WINDOW_RESERVE (WindowSize), EFI_PAGE_SIZE);
++    mDiagHead = HeadSize;
+     Status = AllocateSpan (&Kernel, WindowSize, HeadSize, &Address);
+     Allocated = HeadSize;
+   }
+   if (EFI_ERROR (Status)) { goto Fail; }
++  mDiagStage = 10;
++  mDiagA = Layout.Used;
+   PlaceImage (Address, &Kernel, TreeSize, RamdiskBytes, TrustCacheSize, AddonSize, PolicySize, &Layout);
+   ArgsAddress = Layout.Args;
+   TreeAddress = Layout.Tree;
+@@ -1156,6 +1206,15 @@ Fail:
+   if (Map != NULL) { FreePool (Map); }
+   if (Address != 0) { gBS->FreePages (Address, EFI_SIZE_TO_PAGES (Allocated)); }
+   Print (L"DARWINBOOT: boot refused: %r; firmware retained\n", Status);
++  {
++    CHAR16 DLine[128];
++    UnicodeSPrint (DLine, sizeof (DLine), L"FAIL %r stage=%lu", Status, mDiagStage);
++    DiagDraw (DLine, 0);
++    UnicodeSPrint (DLine, sizeof (DLine), L"W=%lx H=%lx A=%lx", mDiagWin, mDiagHead, mDiagA);
++    DiagDraw (DLine, 1);
++  }
++  DrawFreeRuns ();
++  CpuDeadLoop ();
+   return Status;
+ }
+ 
