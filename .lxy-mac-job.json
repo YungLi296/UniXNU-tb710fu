@@ -1,0 +1,8 @@
+{
+  "kind": "metal",
+  "device_repo": "limingerf/UniXNU-tb710fu",
+  "device_ref": "1538fecc3753dd1b8118d01dd27686332614a3cf",
+  "native_metal_ref": "7b8620cbd28a257d87d67d1ce3298dd4ad7f8911",
+  "framework_ref": "0c1bac3d51a3009dca1708b15a5198f4b43d057a",
+  "release_tag": "lxy-dev12g-metal"
+}

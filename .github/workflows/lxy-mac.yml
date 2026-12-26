@@ -1,10 +1,175 @@
-name: LXY TB710FU macOS build (12GB + LZMA)
+name: lxy-mac standard build
 on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/lxy-mac.yml'
+      - '.lxy-mac-job.json'
   workflow_dispatch:
+    inputs:
+      kind:
+        description: job kind (kernel or metal)
+        default: metal
 permissions:
-  contents: read
+  contents: write
+concurrency:
+  group: lxy-mac-standard
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  noop:
-    runs-on: ubuntu-latest
+  build:
+    runs-on: macos-26-intel
+    timeout-minutes: 90
     steps:
-      - run: echo "superseded by lxy-uefi.yml and lxy-seed.yml"
+      - name: Read job config
+        id: cfg
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, pathlib
+          cfg = json.loads(pathlib.Path('.lxy-mac-job.json').read_text())
+          vals = {
+              'kind': cfg.get('kind', 'metal'),
+              'dev_repo': cfg.get('device_repo', 'limingerf/UniXNU-tb710fu'),
+              'dev_ref': cfg.get('device_ref', '1538fecc3753dd1b8118d01dd27686332614a3cf'),
+              'nm_ref': cfg.get('native_metal_ref', '7b8620cbd28a257d87d67d1ce3298dd4ad7f8911'),
+              'fw_ref': cfg.get('framework_ref', '0c1bac3d51a3009dca1708b15a5198f4b43d057a'),
+              'rel_tag': cfg.get('release_tag', 'lxy-mac-standard'),
+          }
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as fo, open(os.environ['GITHUB_ENV'], 'a') as fe:
+              for k, v in vals.items():
+                  fo.write(f'{k}={v}\n')
+                  fe.write(f'{k.upper()}={v}\n')
+          print('job config:', vals)
+          PY
+      - name: Check out device repo at configured ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ steps.cfg.outputs.dev_repo }}
+          ref: ${{ steps.cfg.outputs.dev_ref }}
+          persist-credentials: false
+      - name: Check out pinned official framework
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ steps.cfg.outputs.fw_ref }}
+          path: .work/UniXNU
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.13'
+      - name: Setup preinstalled llvm@20 and basic tools
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          LLVM_BIN="$(brew --prefix llvm@20)/bin"
+          echo "$LLVM_BIN" >> "$GITHUB_PATH"
+          ln -sfn "$(brew --prefix llvm@20)" /usr/local/opt/llvm 2>/dev/null || true
+          export PATH="$LLVM_BIN:$PATH"
+          brew install dtc bison ninja || true
+          if ! command -v unifdef >/dev/null; then
+            brew install unifdef || true
+            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          fi
+          python3 -c 'import sysconfig; print(sysconfig.get_path("scripts"))' >> "$GITHUB_PATH"
+          which clang llvm-objcopy || true
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+      - name: Metal - fetch NativeMetal and build bundle
+        if: steps.cfg.outputs.kind == 'metal'
+        timeout-minutes: 60
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GPU_ADDON_BUDGET: 12582912
+        run: |
+          set -euo pipefail
+          mkdir -p external/NativeMetal
+          git -C external/NativeMetal init -q
+          git -C external/NativeMetal remote remove origin 2>/dev/null || true
+          git -C external/NativeMetal remote add origin https://github.com/UniXNU/NativeMetal.git
+          git -C external/NativeMetal fetch --depth 1 origin "$NM_REF"
+          git -C external/NativeMetal checkout -q FETCH_HEAD
+          python3 -m pip install --quiet -r .work/UniXNU/scripts/requirements-adreno-compiler.txt
+          python3 -m pip install --quiet meson
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          cargo +1.98.0 --version
+          test "$(git -C external/NativeMetal rev-parse HEAD)" = "$NM_REF"
+          python3 scripts/build-tb710fu-native-metal-v2.py \
+            --source external/NativeMetal \
+            --framework .work/UniXNU \
+            --mesa-src .work/mesa-src \
+            --mesa-build .work/mesa-compiler-macos27 \
+            --out build/tb710fu-native-metal-v2 \
+            --work .work/native-metal-v2-work \
+            --budget-bytes "$GPU_ADDON_BUDGET" \
+            --publish
+          cat build/tb710fu-native-metal-v2/report.json
+      - name: Metal - upload release assets
+        if: steps.cfg.outputs.kind == 'metal'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release view "$REL_TAG" --repo ${{ github.repository }} >/dev/null 2>&1 || gh release create "$REL_TAG" --repo ${{ github.repository }} --title "LXY mac standard (metal)" --notes "built by lxy-mac.yml" --target ${{ github.sha }}
+          gh release upload "$REL_TAG" --repo ${{ github.repository }} build/tb710fu-native-metal-v2/gpuaddon.bin build/tb710fu-native-metal-v2/report.json --clobber
+      - name: Kernel - build and prelink
+        if: steps.cfg.outputs.kind == 'kernel'
+        timeout-minutes: 85
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          JOBS: '4'
+        run: |
+          set -euo pipefail
+          python3 tools/ci_kernel.py configure
+          git -C .work/UniXNU submodule update --init --depth 1 -- kits/XnuPrelink kits/VerifiedRoot drivers/VirtioMmioBlock drivers/RamBlock drivers/AppleKeyStoreState drivers/SoftwareAES drivers/GopFramebuffer drivers/Adreno740 drivers/AdrenoMetal kits/ArmSmmu4K kits/AdrenoFirmware kits/AdrenoPM4
+          revision=$(python3 -c 'import json; print(json.load(open("upstream.lock.json"))["xnu_prelink"]["commit"])')
+          git -C .work/UniXNU/kits/XnuPrelink fetch --unshallow origin main || true
+          git -C .work/UniXNU/kits/XnuPrelink checkout -q "$revision"
+          git -C .work/UniXNU update-index --cacheinfo "160000,$revision,kits/XnuPrelink"
+          python3 tools/ci_kernel.py native
+          python3 tools/ci_kernel.py prelink
+          python3 - <<'PY'
+          import hashlib, lzma, pathlib, struct, json, os
+          root = pathlib.Path.cwd()
+          work = pathlib.Path((root / '.work/resolved-work.txt').read_text().strip())
+          data = (work / 'kernel/kernel.macho').read_bytes()
+          packed = bytearray(lzma.compress(data, format=lzma.FORMAT_ALONE, preset=4))
+          struct.pack_into('<Q', packed, 5, len(data))
+          out = root / '.work/lxy-mac-dist'
+          out.mkdir(parents=True, exist_ok=True)
+          (out / 'kernel.macho.lzma').write_bytes(packed)
+          (out / 'kernel-meta.json').write_text(json.dumps({
+              'device_ref': os.environ['DEV_REF'],
+              'raw_bytes': len(data), 'raw_sha256': hashlib.sha256(data).hexdigest(),
+              'lzma_bytes': len(packed), 'lzma_sha256': hashlib.sha256(packed).hexdigest(),
+          }, indent=2))
+          PY
+      - name: Kernel - upload release assets
+        if: steps.cfg.outputs.kind == 'kernel'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release view "$REL_TAG" --repo ${{ github.repository }} >/dev/null 2>&1 || gh release create "$REL_TAG" --repo ${{ github.repository }} --title "LXY mac standard (kernel)" --notes "built by lxy-mac.yml" --target ${{ github.sha }}
+          gh release upload "$REL_TAG" --repo ${{ github.repository }} .work/lxy-mac-dist/kernel.macho.lzma .work/lxy-mac-dist/kernel-meta.json --clobber
+      - name: Upload artifacts fallback
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: lxy-mac-out-${{ github.run_id }}
+          path: |
+            build/tb710fu-native-metal-v2/gpuaddon.bin
+            build/tb710fu-native-metal-v2/report.json
+            .work/lxy-mac-dist/
+          if-no-files-found: warn
+          retention-days: 3
