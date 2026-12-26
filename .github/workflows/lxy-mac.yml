@@ -64,6 +64,7 @@ jobs:
           ref: ${{ steps.cfg.outputs.dev_ref }}
           persist-credentials: false
       - name: Check out pinned official framework
+        if: steps.cfg.outputs.kind != 'audio'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: UniXNU/UniXNU
@@ -71,9 +72,11 @@ jobs:
           path: .work/UniXNU
           persist-credentials: false
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        if: steps.cfg.outputs.kind != 'audio'
         with:
           python-version: '3.13'
       - name: Setup preinstalled llvm@20 and basic tools
+        if: steps.cfg.outputs.kind != 'audio'
         timeout-minutes: 20
         run: |
           set -euo pipefail
@@ -132,6 +135,22 @@ jobs:
           set -euo pipefail
           gh release view "$REL_TAG" --repo ${{ github.repository }} >/dev/null 2>&1 || gh release create "$REL_TAG" --repo ${{ github.repository }} --title "LXY mac standard (metal)" --notes "built by lxy-mac.yml" --target ${{ github.sha }}
           gh release upload "$REL_TAG" --repo ${{ github.repository }} build/tb710fu-native-metal-v2/gpuaddon.bin build/tb710fu-native-metal-v2/report.json --clobber
+      - name: Audio - build CoreAudio HAL
+        if: steps.cfg.outputs.kind == 'audio'
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          python3 scripts/build-tb710fu-audio-hal.py build/tb710fu-audio-hal arm64e-apple-macos15.0
+          tar -czf build/audio-hal.tar.gz -C build/tb710fu-audio-hal Tb710fuAudio.driver trust.json
+          cat build/tb710fu-audio-hal/trust.json
+      - name: Audio - upload release assets
+        if: steps.cfg.outputs.kind == 'audio'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release view "$REL_TAG" --repo ${{ github.repository }} >/dev/null 2>&1 || gh release create "$REL_TAG" --repo ${{ github.repository }} --title "LXY mac standard (audio-hal)" --notes "built by lxy-mac.yml" --target ${{ github.sha }}
+          gh release upload "$REL_TAG" --repo ${{ github.repository }} build/audio-hal.tar.gz build/tb710fu-audio-hal/trust.json --clobber
       - name: Kernel - build and prelink
         if: steps.cfg.outputs.kind == 'kernel'
         timeout-minutes: 85
