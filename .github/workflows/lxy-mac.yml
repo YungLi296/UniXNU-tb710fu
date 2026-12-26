@@ -78,10 +78,15 @@ jobs:
         run: |
           set -euo pipefail
           LLVM_BIN="$(brew --prefix llvm@20)/bin"
+          BISON_BIN="$(brew --prefix bison)/bin"
+          echo "$BISON_BIN" >> "$GITHUB_PATH"
           echo "$LLVM_BIN" >> "$GITHUB_PATH"
           ln -sfn "$(brew --prefix llvm@20)" /usr/local/opt/llvm 2>/dev/null || true
-          export PATH="$LLVM_BIN:$PATH"
+          export PATH="$BISON_BIN:$LLVM_BIN:$PATH"
           brew install dtc bison ninja || true
+          export PATH="$BISON_BIN:$LLVM_BIN:$PATH"
+          bison --version | head -n 1
+          test "$(command -v bison)" != "/usr/bin/bison"
           if ! command -v unifdef >/dev/null; then
             brew install unifdef || true
             echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
