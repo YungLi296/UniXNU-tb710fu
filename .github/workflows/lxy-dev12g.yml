@@ -1,0 +1,145 @@
+name: LXY dev 12GB 16K kernel
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/lxy-dev12g.yml'
+      - '.dev12g-trigger'
+permissions:
+  contents: write
+concurrency:
+  group: lxy-dev12g-build
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  kernel:
+    runs-on: macos-26-intel
+    timeout-minutes: 90
+    steps:
+      - name: Check out upstream dev at PR45-verified commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: limingerf/UniXNU-tb710fu
+          ref: 1538fecc3753dd1b8118d01dd27686332614a3cf
+          persist-credentials: false
+      - name: Verify exact dev source commit
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "1538fecc3753dd1b8118d01dd27686332614a3cf"
+          git status --short
+      - name: Check out pinned official framework
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/UniXNU
+          ref: 0c1bac3d51a3009dca1708b15a5198f4b43d057a
+          path: .work/UniXNU
+          persist-credentials: false
+      - name: Check out dev-pinned Adreno740 driver
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/Adreno740
+          ref: 0bd6c5e4528833401bd635224862c3f111587866
+          path: .work/Adreno740
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.13'
+      - name: Validate macOS profile and source locks
+        run: python3 tools/ci_kernel.py configure
+      - name: Setup host tools (preinstalled llvm@20 on intel runner)
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          LLVM_BIN="$(brew --prefix llvm@20)/bin"
+          echo "$LLVM_BIN" >> "$GITHUB_PATH"
+          ln -sfn "$(brew --prefix llvm@20)" /usr/local/opt/llvm 2>/dev/null || true
+          export PATH="$LLVM_BIN:$PATH"
+          brew install dtc || true
+          if ! command -v unifdef >/dev/null; then
+            brew install unifdef
+            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          fi
+          which clang llvm-nm llvm-objcopy dtc
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+      - name: Initialize dev-pinned submodules
+        run: git -C .work/UniXNU submodule update --init --depth 1 -- kits/XnuPrelink kits/VerifiedRoot drivers/VirtioMmioBlock drivers/RamBlock drivers/AppleKeyStoreState drivers/SoftwareAES drivers/GopFramebuffer drivers/Adreno740 drivers/AdrenoMetal kits/ArmSmmu4K kits/AdrenoFirmware kits/AdrenoPM4
+      - name: Checkout locked XnuPrelink revision
+        run: |
+          set -euo pipefail
+          revision=$(python3 -c 'import json; print(json.load(open("upstream.lock.json"))["xnu_prelink"]["commit"])')
+          git -C .work/UniXNU/kits/XnuPrelink fetch --unshallow origin main || true
+          git -C .work/UniXNU/kits/XnuPrelink checkout -q "$revision"
+          git -C .work/UniXNU update-index --cacheinfo "160000,$revision,kits/XnuPrelink"
+      - name: Build native arm64e kernel
+        timeout-minutes: 60
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          JOBS: '4'
+        run: python3 tools/ci_kernel.py native
+      - name: Strict prelink kernel
+        timeout-minutes: 30
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tools/ci_kernel.py prelink
+      - name: Verify fileset with DarwinBoot parser and pack LZMA
+        run: |
+          set -euo pipefail
+          work=$(cat .work/resolved-work.txt)
+          python3 .work/UniXNU/drivers/DarwinBoot/Test/test-kernel-parser.py "$work/kernel/kernel.macho"
+          python3 - <<'PY'
+          import hashlib, lzma, pathlib, struct, json
+          root = pathlib.Path.cwd()
+          work = pathlib.Path((root / '.work/resolved-work.txt').read_text().strip())
+          data = (work / 'kernel/kernel.macho').read_bytes()
+          packed = bytearray(lzma.compress(data, format=lzma.FORMAT_ALONE, preset=4))
+          struct.pack_into('<Q', packed, 5, len(data))
+          out = root / '.work/lxy-dev12g-dist'
+          out.mkdir(parents=True, exist_ok=True)
+          (out / 'kernel.macho.lzma').write_bytes(packed)
+          meta = {
+              'dev_commit': '1538fecc3753dd1b8118d01dd27686332614a3cf',
+              'board_toml_sha256': hashlib.sha256((root / 'board.toml').read_bytes()).hexdigest(),
+              'raw_bytes': len(data),
+              'raw_sha256': hashlib.sha256(data).hexdigest(),
+              'lzma_bytes': len(packed),
+              'lzma_sha256': hashlib.sha256(packed).hexdigest(),
+          }
+          (out / 'kernel-meta.json').write_text(json.dumps(meta, indent=2))
+          print(json.dumps(meta, indent=2))
+          PY
+      - name: Upload kernel build artifacts
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: dev12g-kernel-${{ github.run_id }}
+          path: .work/lxy-dev12g-dist/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Publish kernel to dev12g release
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release view lxy-dev12g --repo ${{ github.repository }} >/dev/null 2>&1 || gh release create lxy-dev12g --repo ${{ github.repository }} --title "LXY dev 12GB kernel" --notes "dev@1538fec 16K prelinked kernel LZMA" --target ${{ github.sha }}
+          gh release upload lxy-dev12g --repo ${{ github.repository }} .work/lxy-dev12g-dist/kernel.macho.lzma .work/lxy-dev12g-dist/kernel-meta.json --clobber
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: dev12g-failure-logs-${{ github.run_id }}
+          path: |
+            .work/artifacts/
+          if-no-files-found: warn
+          retention-days: 3
