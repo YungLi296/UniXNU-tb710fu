@@ -1,5 +1,5 @@
 name: lxy-mac standard build
-# penbat trigger (kernel, lzma pack fixed)
+# penbat v2 trigger (pen continuity + BLE pair sysctl + raw trace)
 on:
   push:
     branches: [main]
@@ -170,6 +170,37 @@ jobs:
           set -euo pipefail
           python3 tools/ci_kernel.py configure
           cat > /tmp/lxy-pen-battery.patch <<'LXY_PATCH_EOF'
+          diff --git a/package/Tb710fuInput/Tb710fuBacklightControl.c b/package/Tb710fuInput/Tb710fuBacklightControl.c
+          index 11c9c08..13a514c 100755
+          --- a/package/Tb710fuInput/Tb710fuBacklightControl.c
+          +++ b/package/Tb710fuInput/Tb710fuBacklightControl.c
+          @@ -125,6 +125,26 @@ SYSCTL_PROC(_kern, OID_AUTO, tb710fu_pen,
+               CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+               NULL, 0, pen_sysctl, "I", "TB710FU active stylus (Tab Pen Plus) enable (0/1)");
+           
+          +extern int tb710fu_pen_pairing_get(void);
+          +extern void tb710fu_pen_pairing_set(int enabled);
+          +
+          +static int pen_pairing_sysctl SYSCTL_HANDLER_ARGS
+          +{
+          +    (void)oidp;
+          +    (void)arg1;
+          +    (void)arg2;
+          +    int val = tb710fu_pen_pairing_get();
+          +    int err = sysctl_handle_int(oidp, &val, 0, req);
+          +    if (err || !req->newptr) return err;
+          +    tb710fu_pen_pairing_set(val != 0);
+          +    return 0;
+          +}
+          +
+          +SYSCTL_PROC(_kern, OID_AUTO, tb710fu_pen_pairing,
+          +    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+          +    NULL, 0, pen_pairing_sysctl, "I", "TB710FU pen BLE discovery window (write 1=30s search, 0=stop)");
+          +
+          +
+           static int pogo_sysctl SYSCTL_HANDLER_ARGS
+           {
+               (void)oidp;
           diff --git a/package/Tb710fuInput/Tb710fuHid.c b/package/Tb710fuInput/Tb710fuHid.c
           index ab45379..4e28408 100755
           --- a/package/Tb710fuInput/Tb710fuHid.c
@@ -184,7 +215,7 @@ jobs:
                0x85u, TB710FU_HID_PEN_REPORT_ID,            /* Report ID 4 */
                HID_USAGE, 0x20u,                            /* Stylus */
           diff --git a/package/Tb710fuInput/Tb710fuInputProbe.cpp b/package/Tb710fuInput/Tb710fuInputProbe.cpp
-          index dcb5337..fbf147d 100755
+          index dcb5337..a687ba4 100755
           --- a/package/Tb710fuInput/Tb710fuInputProbe.cpp
           +++ b/package/Tb710fuInput/Tb710fuInputProbe.cpp
           @@ -39,6 +39,7 @@
@@ -205,7 +236,7 @@ jobs:
            #include <libkern/c++/OSSymbol.h>
            #include <libkern/libkern.h>
            #include <mach/kmod.h>
-          @@ -1825,6 +1829,471 @@ void touch_dispatch_frame(const struct tb710fu_track_point *points, int clampedC
+          @@ -1825,6 +1829,599 @@ void touch_dispatch_frame(const struct tb710fu_track_point *points, int clampedC
                }
            }
            
@@ -372,6 +403,45 @@ jobs:
           +static constexpr uintptr_t kIesDispatchEventVA = 0xfffffff00ab59538ULL;
           +static constexpr uintptr_t kIohidVendorDefinedEventVA = 0xfffffff00ab65d44ULL;
           +
+          +static uint32_t gNxModifiers = 0u;
+          +static uint32_t gNxClickMs = 500u;
+          +uint64_t gPenPairUntilNsAtomic = 0;
+          +int gPenPairOnState = 0;
+          +
+          +uint32_t nxpen_get_vendor_id(void *self)
+          +{
+          +    (void)self;
+          +    return 0x17EFu;
+          +}
+          +uint32_t nxpen_get_product_id(void *self)
+          +{
+          +    (void)self;
+          +    return 0x5055u;
+          +}
+          +IOReturn nxpen_set_sys_props(void *self, OSDictionary *props)
+          +{
+          +    if (props) {
+          +        const OSSymbol *mk = OSSymbol::withCString("HIDKeyboardGlobalModifiers");
+          +        OSObject *mObj = mk ? props->getObject(mk) : nullptr;
+          +        OSSafeReleaseNULL(mk);
+          +        OSNumber *mn = OSDynamicCast(OSNumber, mObj);
+          +        if (mn) __atomic_store_n(&gNxModifiers, mn->unsigned32BitValue(), __ATOMIC_RELAXED);
+          +
+          +        const OSSymbol *ck = OSSymbol::withCString("HIDClickTime");
+          +        OSObject *cObj = ck ? props->getObject(ck) : nullptr;
+          +        OSSafeReleaseNULL(ck);
+          +        OSNumber *cn = OSDynamicCast(OSNumber, cObj);
+          +        if (cn) {
+          +            uint64_t ms = cn->unsigned64BitValue() / 1000000ULL;
+          +            if (ms > 0 && ms < 5000) __atomic_store_n(&gNxClickMs, (uint32_t)ms, __ATOMIC_RELAXED);
+          +        }
+          +    }
+          +    typedef IOReturn (*SetSysFn)(void *, OSDictionary *);
+          +    uintptr_t baseFn = 0xfffffff00ab56710ULL + kernel_slide();
+          +    SetSysFn fn = reinterpret_cast<SetSysFn>(ptrauth_sign_unauthenticated((void *)baseFn, ptrauth_key_function_pointer, 0));
+          +    return fn(self, props);
+          +}
+          +
           +const OSMetaClass *nxpen_get_meta_class(const void *self)
           +{
           +    (void)self;
@@ -417,6 +487,9 @@ jobs:
           +            ptrauth_blend_discriminator((void *)&gIesVtable[index], tb710fu_ies_slot_diversity[index]));
           +    }
           +    ies_override(gIesVtable, 7u, (void *)&nxpen_get_meta_class);
+          +    ies_override(gIesVtable, 276u, (void *)&nxpen_get_vendor_id);
+          +    ies_override(gIesVtable, 278u, (void *)&nxpen_get_product_id);
+          +    ies_override(gIesVtable, 293u, (void *)&nxpen_set_sys_props);
           +    ies_override(gIesVtable, 274u, (void *)&nxpen_get_transport);
           +    ies_override(gIesVtable, 282u, (void *)&nxpen_get_product);
           +    ies_override(gIesVtable, 294u, (void *)&nxpen_get_usage_pairs);
@@ -482,6 +555,7 @@ jobs:
           +    svc->setProperty("VendorID", (uint64_t)0x17EFu, 32u);
           +    svc->setProperty("ProductID", (uint64_t)0x5055u, 32u);
           +    svc->setProperty("Built-In", kOSBooleanTrue);
+          +    svc->setProperty("HIDServiceGlobalModifiersUsage", (uint64_t)1u, 32u);
           +
           +    OSDictionary *pair = OSDictionary::withCapacity(2);
           +    OSNumber *page = OSNumber::withNumber((unsigned long long)0xff00u, 32);
@@ -531,6 +605,7 @@ jobs:
           +    absolutetime_to_nanoseconds(now, &ns);
           +    nx.payload.time = ns;
           +    nx.payload.service_id = gNxPenService->getRegistryEntryID();
+          +    nx.payload.flags = (int32_t)__atomic_load_n(&gNxModifiers, __ATOMIC_RELAXED);
           +
           +    const bool isRight = (b1 != 0);
           +    if (kind == NXP_KIND_ENTER || kind == NXP_KIND_LEAVE) {
@@ -553,7 +628,8 @@ jobs:
           +        point.y = (int32_t)y;
           +        point.buttons = (uint16_t)((kind == NXP_KIND_DOWN || kind == NXP_KIND_DRAG || kind == NXP_KIND_UP ? NXP_BTN_TIP : 0u) |
           +                                   (b1 ? NXP_BTN_LOWER : 0u) | (b2 ? 0x4u : 0u));
-          +        point.pressure = (uint16_t)((uint32_t)pressure * 65535u / 4095u);
+          +        uint32_t prClamp = (uint32_t)pressure > 8191u ? 8191u : (uint32_t)pressure;
+          +        point.pressure = (uint16_t)(prClamp * 65535u / 8191u);
           +        point.tilt.x = (int16_t)((int32_t)tiltX * 32767 / 60);
           +        point.tilt.y = (int16_t)(-(int32_t)tiltY * 32767 / 60);
           +        point.deviceID = 1u;
@@ -572,7 +648,7 @@ jobs:
           +            nx.payload.data.mouse.tablet.point = point;
           +        } else {
           +            nx.payload.type = (kind == NXP_KIND_MOVE) ? NX_MOUSEMOVED : (isRight ? NX_RMOUSEDRAGGED : NX_LMOUSEDRAGGED);
-          +            nx.payload.data.mouseMove.subType = NXP_SUBTYPE_TABLET_POINT;
+          +            nx.payload.data.mouseMove.subType = (pressure > 0u) ? NXP_SUBTYPE_TABLET_POINT : 0u;
           +            nx.payload.data.mouseMove.tablet.point = point;
           +        }
           +    }
@@ -645,7 +721,7 @@ jobs:
           +        kind = tip ? NXP_KIND_DRAG : NXP_KIND_UP;
           +    } else if (tip) {
           +        gNxPenTrack.clicks = (gNxPenTrack.clicks > 0 && gNxPenTrack.right == (b1 != 0) &&
-          +                              nowMs >= gNxPenTrack.tapMs && (nowMs - gNxPenTrack.tapMs) < 500ULL && beside)
+          +                              nowMs >= gNxPenTrack.tapMs && (nowMs - gNxPenTrack.tapMs) < __atomic_load_n(&gNxClickMs, __ATOMIC_RELAXED) && beside)
           +                                 ? gNxPenTrack.clicks + 1 : 1;
           +        gNxPenTrack.down = true;
           +        gNxPenTrack.right = (b1 != 0);
@@ -674,36 +750,125 @@ jobs:
           +    return __atomic_load_n(&gNxPenReady, __ATOMIC_RELAXED) && gNxPenService != nullptr;
           +}
           +
+          +// Trace last 12 interesting pen frames (notifications, button bits, non-0x01 formats, 1/32 sample) for SSH ioreg inspection
+          +static char gNxTraceLines[12][128];
+          +static unsigned gNxTraceCount = 0u;
+          +static uint64_t gNxTraceSeq = 0u;
+          +static uint64_t gNxLastTracePropNs = 0u;
+          +static uint32_t gNxSampleDiv = 0u;
+          +
+          +static void nx_pen_trace_frame(const uint8_t *r, const char *tag)
+          +{
+          +    unsigned slot = (unsigned)(gNxTraceSeq % 12u);
+          +    gNxTraceSeq++;
+          +    snprintf(gNxTraceLines[slot], sizeof(gNxTraceLines[slot]),
+          +             "%u %s h:%02x,%02x,%02x p: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x",
+          +             (unsigned)(gNxTraceSeq % 100000u), tag,
+          +             r[0], r[1], r[2],
+          +             r[65], r[66], r[67], r[68], r[69], r[70], r[71], r[72], r[73], r[74], r[75], r[76]);
+          +    if (gNxTraceCount < 12u) gNxTraceCount++;
+          +    if (!gNxPenService || !__atomic_load_n(&gNxPenReady, __ATOMIC_RELAXED)) return;
+          +    uint64_t now = now_ns();
+          +    if (now - __atomic_load_n(&gNxLastTracePropNs, __ATOMIC_RELAXED) < 100000000ULL) return; // max 10Hz property update
+          +    __atomic_store_n(&gNxLastTracePropNs, now, __ATOMIC_RELAXED);
+          +    char buf[1800];
+          +    size_t used = 0u;
+          +    buf[0] = '\0';
+          +    unsigned total = gNxTraceCount;
+          +    for (unsigned i = 0; i < total; ++i) {
+          +        unsigned idx = (gNxTraceSeq - total + i) % 12u;
+          +        int n = snprintf(buf + used, sizeof(buf) - used, "%s\n", gNxTraceLines[idx]);
+          +        if (n <= 0 || (size_t)n >= sizeof(buf) - used) break;
+          +        used += (size_t)n;
+          +    }
+          +    OSString *s = OSString::withCString(buf);
+          +    if (s) {
+          +        gNxPenService->setProperty("NxPenRawTrace", s);
+          +        s->release();
+          +    }
+          +}
+          +
+          +static void nx_pen_process_report(const uint8_t *report, size_t bytes)
+          +{
+          +    if (!report || bytes < 80u) return;
+          +    if (((report[0] >> 3) == 30u) && report[1] == 5u) {
+          +        nx_pen_trace_frame(report, "N");
+          +        // Pen notification: report[2] 0=out-of-range, 1=detected, 2=entered
+          +        if (report[2] == 0u) nx_pen_feed(nullptr);
+          +        // 1/2 keep hover state intact (do not lift or fake click)
+          +        return;
+          +    }
+          +    struct tb710fu_nvt_pen pen{};
+          +    int rc = tb710fu_nvt_decode_pen(report, bytes, &pen);
+          +    if (rc == 1) {
+          +        gNxSampleDiv++;
+          +        if (pen.btn1 || pen.btn2) nx_pen_trace_frame(report, "B");
+          +        else if ((gNxSampleDiv % 32u) == 0u) nx_pen_trace_frame(report, "D");
+          +        nx_pen_feed(&pen);
+          +    } else {
+          +        nx_pen_trace_frame(report, "F");
+          +        // Only 0xff means pen physically absent; 0xf0/0xf1 identity packets are ignored to keep strokes continuous
+          +        if (pen.format_id == 0xffu) nx_pen_feed(nullptr);
+          +    }
+          +}
+          +
+          +static void service_pen_pairing(void)
+          +{
+          +    uint64_t until = __atomic_load_n(&gPenPairUntilNsAtomic, __ATOMIC_ACQUIRE);
+          +    if (until != 0ULL && now_ns() >= until) {
+          +        uint64_t expected = until;
+          +        __atomic_compare_exchange_n(&gPenPairUntilNsAtomic, &expected, 0ULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+          +        until = 0ULL;
+          +    }
+          +    int want = (until != 0ULL && __atomic_load_n(&gPenEnabled, __ATOMIC_ACQUIRE)) ? 1 : 0;
+          +    int onState = __atomic_load_n(&gPenPairOnState, __ATOMIC_RELAXED);
+          +    if (want != onState) {
+          +        int rc = tb710fu_nvt_set_pen_pairing(&gChip, want);
+          +        if (rc == TB710FU_NVT_OK || want == 0) {
+          +            __atomic_store_n(&gPenPairOnState, want, __ATOMIC_RELAXED);
+          +            TB710FU_LOG("pen pairing search mode %d sent rc=%d\n", want ? 2 : 3, rc);
+          +        } else {
+          +            TB710FU_LOG("pen pairing cmd failed want=%d rc=%d\n", want, rc);
+          +        }
+          +    }
+          +}
+          +
            void touch_loop(void)
            {
                unsigned frames = 0u;
-          @@ -2041,13 +2510,22 @@ void touch_loop(void)
+          @@ -2038,16 +2635,23 @@ void touch_loop(void)
+                       IOSleep(100);
+                       continue;
+                   }
+          +        service_pen_pairing();
                    if (__atomic_load_n(&gPenEnabled, __ATOMIC_ACQUIRE)) {
-                       struct tb710fu_nvt_pen pen{};
-                       if (tb710fu_nvt_decode_pen(reportBuf, sizeof(reportBuf), &pen) == 1) {
+          -            struct tb710fu_nvt_pen pen{};
+          -            if (tb710fu_nvt_decode_pen(reportBuf, sizeof(reportBuf), &pen) == 1) {
           -                pen_submit(1, pen.pressure > 0u, pen.btn1, pen.btn2,
           -                           pen.x, pen.y, pen.pressure, pen.tilt_x, pen.tilt_y);
           -                gPenActive = true;
-          +                if (nx_pen_active()) {
-          +                    nx_pen_feed(&pen);
-          +                } else {
+          -            } else if (gPenActive) {
+          -                pen_submit(0, 0, 0, 0, 0u, 0u, 0u, 0, 0);
+          -                gPenActive = false;
+          +            if (nx_pen_active()) {
+          +                nx_pen_process_report(reportBuf, sizeof(reportBuf));
+          +            } else {
+          +                struct tb710fu_nvt_pen pen{};
+          +                if (tb710fu_nvt_decode_pen(reportBuf, sizeof(reportBuf), &pen) == 1) {
           +                    pen_submit(1, pen.pressure > 0u, pen.btn1, pen.btn2,
           +                               pen.x, pen.y, pen.pressure, pen.tilt_x, pen.tilt_y);
           +                    gPenActive = true;
+          +                } else if (gPenActive) {
+          +                    pen_submit(0, 0, 0, 0, 0u, 0u, 0u, 0, 0);
+          +                    gPenActive = false;
           +                }
-          +            } else if (nx_pen_active()) {
-          +                nx_pen_feed(nullptr);
-          +                gPenActive = false;
-                       } else if (gPenActive) {
-                           pen_submit(0, 0, 0, 0, 0u, 0u, 0u, 0, 0);
-                           gPenActive = false;
                        }
           +        } else if (nx_pen_active()) {
           +            nx_pen_feed(nullptr);
                    }
                    if (count > 0) {
                        const uint64_t contactTime = mach_absolute_time();
-          @@ -2258,18 +2736,21 @@ void touch_start(void)
+          @@ -2258,18 +2862,21 @@ void touch_start(void)
                    return;
                }
            
@@ -737,6 +902,83 @@ jobs:
                    }
                }
            
+          @@ -3349,6 +3956,22 @@ extern "C" void tb710fu_no_sleep_set(int enabled)
+               __atomic_store_n(&gNoSleepEnabled, enabled ? 1 : 0, __ATOMIC_RELEASE);
+           }
+           
+          +extern "C" int tb710fu_pen_pairing_get(void)
+          +{
+          +    uint64_t u = __atomic_load_n(&gPenPairUntilNsAtomic, __ATOMIC_ACQUIRE);
+          +    if (u != 0ULL && now_ns() >= u) return 0;
+          +    return u != 0ULL ? 1 : 0;
+          +}
+          +
+          +extern "C" void tb710fu_pen_pairing_set(int enabled)
+          +{
+          +    if (enabled) {
+          +        __atomic_store_n(&gPenPairUntilNsAtomic, now_ns() + 30ULL * 1000000000ULL, __ATOMIC_RELEASE);
+          +    } else {
+          +        __atomic_store_n(&gPenPairUntilNsAtomic, 0ULL, __ATOMIC_RELEASE);
+          +    }
+          +}
+          +
+           extern "C" int tb710fu_pen_get(void)
+           {
+               return __atomic_load_n(&gPenEnabled, __ATOMIC_ACQUIRE) ? 1 : 0;
+          diff --git a/package/Tb710fuInput/Tb710fuNvt.c b/package/Tb710fuInput/Tb710fuNvt.c
+          index 9f20d7d..dfab1c5 100755
+          --- a/package/Tb710fuInput/Tb710fuNvt.c
+          +++ b/package/Tb710fuInput/Tb710fuNvt.c
+          @@ -891,6 +891,28 @@ int tb710fu_nvt_set_pen_support(struct tb710fu_nvt_chip *chip, int enable)
+               return TB710FU_NVT_ERR_TIMEOUT;
+           }
+           
+          +int tb710fu_nvt_set_pen_pairing(struct tb710fu_nvt_chip *chip, int searching)
+          +{
+          +    uint8_t cmd[2];
+          +    uint8_t ack = 0xFFu;
+          +    int retry;
+          +    int rc;
+          +
+          +    if (!chip || !chip->bus) return TB710FU_NVT_ERR_PARAM;
+          +    cmd[0] = TB710FU_NVT_HOST_CMD_PEN;
+          +    cmd[1] = searching ? 0x02u : 0x03u;
+          +    /* Re-issue the write on each attempt; polling an unaccepted write cannot recover. */
+          +    for (retry = 0; retry < 5; ++retry) {
+          +        rc = tb710fu_nvt_write(chip, chip->event_buf + TB710FU_NVT_EVENT_HOST_CMD, cmd, sizeof(cmd));
+          +        if (rc != TB710FU_NVT_OK) return rc;
+          +        if (chip->bus->delay_ms) chip->bus->delay_ms(chip->bus->ctx, 20u);
+          +        rc = tb710fu_nvt_read(chip, chip->event_buf + TB710FU_NVT_EVENT_HOST_CMD, &ack, 1u);
+          +        if (rc != TB710FU_NVT_OK) return rc;
+          +        if (ack == 0x00u) return TB710FU_NVT_OK;
+          +    }
+          +    return TB710FU_NVT_ERR_TIMEOUT;
+          +}
+          +
+           int tb710fu_nvt_decode_pen(const uint8_t *report, size_t bytes, struct tb710fu_nvt_pen *out)
+           {
+               const uint8_t *p;
+          diff --git a/package/Tb710fuInput/Tb710fuNvt.h b/package/Tb710fuInput/Tb710fuNvt.h
+          index 311361f..4458818 100755
+          --- a/package/Tb710fuInput/Tb710fuNvt.h
+          +++ b/package/Tb710fuInput/Tb710fuNvt.h
+          @@ -163,7 +163,7 @@ int tb710fu_nvt_write_byte(struct tb710fu_nvt_chip *chip, uint32_t address, uint
+           #define TB710FU_NVT_PEN_LEN          14u
+           #define TB710FU_NVT_PEN_MAX_X        32000u
+           #define TB710FU_NVT_PEN_MAX_Y        20000u
+          -#define TB710FU_NVT_PEN_MAX_PRESSURE 4095u
+          +#define TB710FU_NVT_PEN_MAX_PRESSURE 8191u
+           #define TB710FU_NVT_PEN_MAX_TILT     60
+           #define TB710FU_NVT_RESET_STATE_INIT 0xA0u
+           #define TB710FU_NVT_RESET_STATE_MAX  0xAFu
+          @@ -257,6 +257,7 @@ struct tb710fu_nvt_pen {
+           };
+           
+           int tb710fu_nvt_set_pen_support(struct tb710fu_nvt_chip *chip, int enable);
+          +int tb710fu_nvt_set_pen_pairing(struct tb710fu_nvt_chip *chip, int searching);
+           int tb710fu_nvt_decode_pen(const uint8_t *report, size_t bytes, struct tb710fu_nvt_pen *out);
+           
+           #endif /* TB710FU_NVT_H */
           diff --git a/b/package/Tb710fuInput/Tb710fuNxPenSlots.h b/package/Tb710fuInput/Tb710fuNxPenSlots.h
           new file mode 100644
           index 0000000..5c39567
