@@ -71,6 +71,14 @@ jobs:
           ref: ${{ steps.cfg.outputs.fw_ref }}
           path: .work/UniXNU
           persist-credentials: false
+      - name: Kernel - check out pinned Adreno740 reference
+        if: steps.cfg.outputs.kind == 'kernel'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/Adreno740
+          ref: 0bd6c5e4528833401bd635224862c3f111587866
+          path: .work/Adreno740
+          persist-credentials: false
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         if: steps.cfg.outputs.kind != 'audio'
         with:
@@ -160,6 +168,837 @@ jobs:
         run: |
           set -euo pipefail
           python3 tools/ci_kernel.py configure
+          cat > /tmp/lxy-pen-battery.patch <<'LXY_PATCH_EOF'
+          diff --git a/package/Tb710fuInput/Tb710fuHid.c b/package/Tb710fuInput/Tb710fuHid.c
+          index ab45379..4e28408 100755
+          --- a/package/Tb710fuInput/Tb710fuHid.c
+          +++ b/package/Tb710fuInput/Tb710fuHid.c
+          @@ -155,7 +155,7 @@ const uint8_t tb710fu_hid_pen_descriptor[] = {
+                * byte 7: X Tilt (0x3D, -60..60 deg)
+                * byte 8: Y Tilt (0x3E, -60..60 deg) */
+               HID_USAGE_PAGE, HID_PAGE_DIGITIZER,
+          -    HID_USAGE, 0x02u,                            /* Pen */
+          +    HID_USAGE, 0x20u,                            /* Stylus (backboardd whitelist) */
+               HID_COLLECTION, 0x01u,                       /* Application */
+               0x85u, TB710FU_HID_PEN_REPORT_ID,            /* Report ID 4 */
+               HID_USAGE, 0x20u,                            /* Stylus */
+          diff --git a/package/Tb710fuInput/Tb710fuInputProbe.cpp b/package/Tb710fuInput/Tb710fuInputProbe.cpp
+          index dcb5337..fbf147d 100755
+          --- a/package/Tb710fuInput/Tb710fuInputProbe.cpp
+          +++ b/package/Tb710fuInput/Tb710fuInputProbe.cpp
+          @@ -39,6 +39,7 @@
+           #include "Opd2515TouchProto.h"
+           #include "Opd2515TouchGesture.h"
+           #include "Opd2515KbdProto.h"
+          +#include "Tb710fuNxPenSlots.h"
+           
+           extern "C" int armcpu_sleep_register(const struct armcpu_sleep_board *);
+           extern "C" volatile struct armcpu_sleep_stats armcpu_sleep_stats;
+          @@ -59,6 +60,9 @@ extern "C" uint32_t tb710fu_rpmh_irq_update(uintptr_t address, uint32_t mask, ui
+           #include <libkern/c++/OSBoolean.h>
+           #include <libkern/c++/OSData.h>
+           #include <libkern/c++/OSMetaClass.h>
+          +#include <libkern/c++/OSArray.h>
+          +#include <libkern/c++/OSNumber.h>
+          +#include <libkern/c++/OSString.h>
+           #include <libkern/c++/OSSymbol.h>
+           #include <libkern/libkern.h>
+           #include <mach/kmod.h>
+          @@ -1825,6 +1829,471 @@ void touch_dispatch_frame(const struct tb710fu_track_point *points, int clampedC
+               }
+           }
+           
+          +
+          +/* ---- Native NXEventExt active pen service (Erhai model) ----
+          + * IOHIDEventDriver's Digitizer pen events lose pressure/tilt in SkyLight and backboardd drops
+          + * services with PrimaryUsage=0x02. Dispatch IOHIDSystem postEvent-format NXEventExt records
+          + * inside vendorDefined events (0xff00/0x17) through a runtime-adopted IOHIDEventService. */
+          +
+          +struct NxTabletPointData {
+          +    int32_t x, y, z;
+          +    uint16_t buttons, pressure;
+          +    struct { int16_t x, y; } tilt;
+          +    uint16_t rotation;
+          +    int16_t tangentialPressure;
+          +    uint16_t deviceID;
+          +    int16_t vendor1, vendor2, vendor3;
+          +};
+          +struct NxTabletProximityData {
+          +    uint16_t vendorID, tabletID, pointerID, deviceID, systemTabletID, vendorPointerType;
+          +    uint32_t pointerSerialNumber;
+          +    uint64_t uniqueID __attribute__((packed));
+          +    uint32_t capabilityMask;
+          +    uint8_t pointerType, enterProximity;
+          +    int16_t reserved1;
+          +};
+          +union NxEventData {
+          +    struct {
+          +        uint8_t subx, suby;
+          +        int16_t eventNum;
+          +        int32_t click;
+          +        uint8_t pressure, buttonNumber, subType, reserved2;
+          +        int32_t reserved3;
+          +        union { NxTabletPointData point; NxTabletProximityData proximity; } tablet;
+          +    } mouse;
+          +    struct {
+          +        int32_t dx, dy;
+          +        uint8_t subx, suby, subType, reserved1;
+          +        int32_t reserved2;
+          +        union { NxTabletPointData point; NxTabletProximityData proximity; } tablet;
+          +    } mouseMove;
+          +    struct {
+          +        uint16_t origCharSet;
+          +        int16_t repeat;
+          +        uint16_t charSet, charCode, keyCode, origCharCode;
+          +        int32_t reserved1;
+          +        uint32_t keyboardType;
+          +        int32_t reserved2, reserved3, reserved4, reserved5[4];
+          +    } key;
+          +    struct {
+          +        int16_t reserved, eventNum;
+          +        int32_t trackingNum, userData, r1, r2, r3, r4, r5, r6[4];
+          +    } tracking;
+          +    struct {
+          +        int16_t deltaAxis1, deltaAxis2, deltaAxis3, r1;
+          +        int32_t fixedDeltaAxis1, fixedDeltaAxis2, fixedDeltaAxis3;
+          +        int32_t pointDeltaAxis1, pointDeltaAxis2, pointDeltaAxis3, r8[4];
+          +    } scrollWheel, zoom;
+          +    struct {
+          +        int16_t reserved, subType;
+          +        union { float F[11]; int32_t L[11]; int16_t S[22]; char C[44]; } misc;
+          +    } compound;
+          +    struct {
+          +        int32_t x, y, z;
+          +        uint16_t buttons, pressure;
+          +        struct { int16_t x, y; } tilt;
+          +        uint16_t rotation;
+          +        int16_t tangentialPressure;
+          +        uint16_t deviceID;
+          +        int16_t vendor1, vendor2, vendor3;
+          +        int32_t r[4];
+          +    } tablet;
+          +    struct {
+          +        uint16_t vendorID, tabletID, pointerID, deviceID, systemTabletID, vendorPointerType;
+          +        uint32_t pointerSerialNumber;
+          +        uint64_t uniqueID __attribute__((packed));
+          +        uint32_t capabilityMask;
+          +        uint8_t pointerType, enterProximity;
+          +        int16_t reserved1;
+          +        int32_t r2[4];
+          +    } proximity;
+          +};
+          +struct NxEvent {
+          +    int32_t type;
+          +    struct { int32_t x, y; } location;
+          +    uint64_t time __attribute__((packed));
+          +    int32_t flags;
+          +    uint32_t window;
+          +    uint64_t service_id __attribute__((packed));
+          +    int32_t ext_pid;
+          +    NxEventData data;
+          +};
+          +struct NxEventExtension {
+          +    uint32_t flags;
+          +    uint32_t audit[8];
+          +};
+          +struct NxEventExt {
+          +    NxEvent payload;
+          +    NxEventExtension extension;
+          +};
+          +static_assert(sizeof(NxTabletPointData) == 32, "tablet point layout");
+          +static_assert(sizeof(NxTabletProximityData) == 32, "tablet prox layout");
+          +static_assert(sizeof(NxEventData) == 48, "nx data layout");
+          +static_assert(sizeof(NxEvent) == 88, "nx event layout");
+          +static_assert(__builtin_offsetof(NxEvent, data) == 40, "nx data offset");
+          +static_assert(__builtin_offsetof(NxEvent, service_id) == 28, "nx service_id offset");
+          +static_assert(sizeof(NxEventExtension) == 36, "nx ext layout");
+          +static_assert(sizeof(NxEventExt) == 124, "nx event ext total layout");
+          +static_assert(__builtin_offsetof(NxEventExt, extension) == 88, "nx extension offset");
+          +
+          +enum {
+          +    NX_LMOUSEDOWN = 1,
+          +    NX_LMOUSEUP = 2,
+          +    NX_RMOUSEDOWN = 3,
+          +    NX_RMOUSEUP = 4,
+          +    NX_MOUSEMOVED = 5,
+          +    NX_LMOUSEDRAGGED = 6,
+          +    NX_RMOUSEDRAGGED = 7,
+          +    NX_TABLETPROXIMITY = 24
+          +};
+          +enum {
+          +    NXP_SUBTYPE_TABLET_POINT = 1,
+          +    NXP_BTN_TIP = 0x0001,
+          +    NXP_BTN_LOWER = 0x0002,
+          +    NXP_KIND_ENTER = 0,
+          +    NXP_KIND_LEAVE = 1,
+          +    NXP_KIND_MOVE = 2,
+          +    NXP_KIND_DOWN = 3,
+          +    NXP_KIND_DRAG = 4,
+          +    NXP_KIND_UP = 5
+          +};
+          +
+          +/* integer-only IEEE754 float bits of value/max in [0,1] (kernel forbids FPU) */
+          +static uint32_t nx_unit_float_bits(uint32_t value, uint32_t maxv)
+          +{
+          +    if (!value) return 0u;
+          +    if (value >= maxv) return 0x3f800000u;
+          +    unsigned shift = 23u;
+          +    while (((uint64_t(value) << shift) / maxv) >> 23 == 0 && shift < 62u) ++shift;
+          +    return ((150u - shift) << 23) | (uint32_t((uint64_t(value) << shift) / maxv) & 0x7fffffu);
+          +}
+          +
+          +struct NxPenObj {
+          +    uint8_t familyStorage[0xc8];
+          +};
+          +static_assert(sizeof(NxPenObj) == 0xc8, "IOHIDEventService instance size 0xc8 on 26C5035r");
+          +
+          +class Tb710fuIesMetaClass final : public OSMetaClass {
+          +public:
+          +    static void *operator new(size_t, void *p) noexcept { return p; }
+          +    Tb710fuIesMetaClass(const char *name, const OSMetaClass *superClass, unsigned int size)
+          +        : OSMetaClass(name, superClass, size) {}
+          +    OSObject *alloc() const override { return nullptr; }
+          +};
+          +
+          +alignas(Tb710fuIesMetaClass) unsigned char gIesMetaStorage[sizeof(Tb710fuIesMetaClass)];
+          +static const OSMetaClass *gIesMetaClass = nullptr;
+          +static uint64_t gIesVtable[TB710FU_IES_VTABLE_SLOTS];
+          +static ::IOService *gNxPenService = nullptr;
+          +static bool gNxPenReady = false;
+          +
+          +static constexpr uintptr_t kIesMetaClassVA = 0xfffffff00cc24c28ULL;
+          +static constexpr uintptr_t kIesC2VA = 0xfffffff00ab54290ULL;
+          +static constexpr uintptr_t kIesDispatchEventVA = 0xfffffff00ab59538ULL;
+          +static constexpr uintptr_t kIohidVendorDefinedEventVA = 0xfffffff00ab65d44ULL;
+          +
+          +const OSMetaClass *nxpen_get_meta_class(const void *self)
+          +{
+          +    (void)self;
+          +    return gIesMetaClass ? gIesMetaClass : find_meta_class("IOHIDEventService");
+          +}
+          +OSString *nxpen_get_transport(void *self)
+          +{
+          +    ::IOService *svc = reinterpret_cast<::IOService *>(self);
+          +    return OSDynamicCast(OSString, svc->getProperty("Transport"));
+          +}
+          +OSString *nxpen_get_product(void *self)
+          +{
+          +    ::IOService *svc = reinterpret_cast<::IOService *>(self);
+          +    return OSDynamicCast(OSString, svc->getProperty("Product"));
+          +}
+          +OSArray *nxpen_get_usage_pairs(void *self)
+          +{
+          +    ::IOService *svc = reinterpret_cast<::IOService *>(self);
+          +    return OSDynamicCast(OSArray, svc->getProperty("DeviceUsagePairs"));
+          +}
+          +
+          +static void ies_override(uint64_t *table, unsigned slot, void *function)
+          +{
+          +    void *raw = ptrauth_strip(function, ptrauth_key_function_pointer);
+          +    table[slot] = (uint64_t)(uintptr_t)ptrauth_sign_unauthenticated(
+          +        raw, ptrauth_key_function_pointer,
+          +        ptrauth_blend_discriminator(&table[slot], tb710fu_ies_slot_diversity[slot]));
+          +}
+          +
+          +static bool adopt_ies_vtable(::IOService *svc)
+          +{
+          +    void *live = ptrauth_strip(*(void **)(void *)svc, ptrauth_key_cxx_vtable_pointer);
+          +    if (!live || !is_kernel_pointer(live)) return false;
+          +    for (unsigned index = 0u; index < TB710FU_IES_VTABLE_SLOTS; ++index) {
+          +        const uint64_t entry = ((const uint64_t *)live)[index];
+          +        const void *raw = ptrauth_strip((const void *)(uintptr_t)entry, ptrauth_key_function_pointer);
+          +        if (!entry || !is_kernel_pointer(raw)) {
+          +            TB710FU_LOG("nxpen: IES slot %u strips outside kernel text\n", index);
+          +            return false;
+          +        }
+          +        gIesVtable[index] = (uint64_t)(uintptr_t)ptrauth_sign_unauthenticated(
+          +            (void *)raw, ptrauth_key_function_pointer,
+          +            ptrauth_blend_discriminator((void *)&gIesVtable[index], tb710fu_ies_slot_diversity[index]));
+          +    }
+          +    ies_override(gIesVtable, 7u, (void *)&nxpen_get_meta_class);
+          +    ies_override(gIesVtable, 274u, (void *)&nxpen_get_transport);
+          +    ies_override(gIesVtable, 282u, (void *)&nxpen_get_product);
+          +    ies_override(gIesVtable, 294u, (void *)&nxpen_get_usage_pairs);
+          +    void *vptr = ptrauth_sign_unauthenticated(
+          +        (void *)gIesVtable, ptrauth_key_cxx_vtable_pointer,
+          +        ptrauth_blend_discriminator((void *)svc, kMetaClassBaseDiversity));
+          +    *(void **)(void *)svc = vptr;
+          +    return true;
+          +}
+          +
+          +static bool start_nx_pen_service(void)
+          +{
+          +    if (gNxPenReady && gNxPenService) return true;
+          +    uint32_t nxEnabled = 1u;
+          +    PE_parse_boot_argn("tb710fu-nxpen", &nxEnabled, sizeof(nxEnabled));
+          +    if (!nxEnabled || !gHidResource) return false;
+          +    if (!ensure_hid_family()) return false;
+          +
+          +    const OSMetaClass *super = find_meta_class("IOHIDEventService");
+          +    if (!super) {
+          +        TB710FU_LOG("nxpen: IOHIDEventService metaclass absent\n");
+          +        return false;
+          +    }
+          +    const uintptr_t slide = kernel_slide();
+          +    const uintptr_t iesSlide = (uintptr_t)super - kIesMetaClassVA;
+          +    if (super->getClassSize() != sizeof(NxPenObj) || iesSlide != slide || (slide & 0x3fffULL) != 0u) {
+          +        TB710FU_LOG("nxpen: ABI mismatch extent=%u expected=%u slide=%llx iesSlide=%llx\n",
+          +                    (unsigned)super->getClassSize(), (unsigned)sizeof(NxPenObj),
+          +                    (unsigned long long)slide, (unsigned long long)iesSlide);
+          +        return false;
+          +    }
+          +    const OSMetaClass *meta = gIesMetaClass;
+          +    if (!meta) {
+          +        void *modHandle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+          +        if (!modHandle) return false;
+          +        Tb710fuIesMetaClass *created = new (gIesMetaStorage) Tb710fuIesMetaClass(
+          +            "Tb710fuNxPenService", super, (unsigned int)sizeof(NxPenObj));
+          +        const OSReturn status = OSMetaClass::postModLoad(modHandle);
+          +        if (status != kOSReturnSuccess) {
+          +            TB710FU_LOG("nxpen: metaclass postModLoad failed %x\n", (unsigned)status);
+          +            return false;
+          +        }
+          +        gIesMetaClass = meta = created;
+          +    }
+          +
+          +    NxPenObj *object = (NxPenObj *)OSObject::operator new(sizeof(NxPenObj));
+          +    if (!object) return false;
+          +    memset(object, 0, sizeof(NxPenObj));
+          +    const uintptr_t c2Addr = kIesC2VA + slide;
+          +    typedef void (*C2Fn)(void *, const OSMetaClass *);
+          +    C2Fn c2 = reinterpret_cast<C2Fn>(ptrauth_sign_unauthenticated((void *)c2Addr, ptrauth_key_function_pointer, 0));
+          +    c2(object, meta);
+          +
+          +    ::IOService *svc = reinterpret_cast<::IOService *>(object);
+          +    if (!adopt_ies_vtable(svc) || !svc->init()) {
+          +        TB710FU_LOG("nxpen: vtable adopt or init failed\n");
+          +        svc->release();
+          +        return false;
+          +    }
+          +
+          +    svc->setProperty("Product", "TB710FU Active Pen");
+          +    svc->setProperty("Transport", "SPI");
+          +    svc->setProperty("VendorID", (uint64_t)0x17EFu, 32u);
+          +    svc->setProperty("ProductID", (uint64_t)0x5055u, 32u);
+          +    svc->setProperty("Built-In", kOSBooleanTrue);
+          +
+          +    OSDictionary *pair = OSDictionary::withCapacity(2);
+          +    OSNumber *page = OSNumber::withNumber((unsigned long long)0xff00u, 32);
+          +    OSNumber *usage = OSNumber::withNumber((unsigned long long)0x17u, 32);
+          +    const OSObject *first = pair;
+          +    OSArray *pairs = nullptr;
+          +    if (pair && page && usage &&
+          +        pair->setObject("DeviceUsagePage", page) && pair->setObject("DeviceUsage", usage)) {
+          +        pairs = OSArray::withObjects(&first, 1);
+          +    }
+          +    OSSafeReleaseNULL(pair);
+          +    OSSafeReleaseNULL(page);
+          +    OSSafeReleaseNULL(usage);
+          +    if (!pairs) {
+          +        svc->release();
+          +        return false;
+          +    }
+          +    svc->setProperty("DeviceUsagePairs", pairs);
+          +    OSSafeReleaseNULL(pairs);
+          +
+          +    if (!svc->attach(gHidResource)) {
+          +        TB710FU_LOG("nxpen: attach to IOResources failed\n");
+          +        svc->release();
+          +        return false;
+          +    }
+          +    if (!svc->start(gHidResource)) {
+          +        TB710FU_LOG("nxpen: start failed\n");
+          +        svc->detach(gHidResource);
+          +        svc->release();
+          +        return false;
+          +    }
+          +    svc->registerService();
+          +    gNxPenService = svc;
+          +    __atomic_store_n(&gNxPenReady, true, __ATOMIC_RELEASE);
+          +    TB710FU_LOG("nxpen: IOHIDEventService NXEventExt pen service started\n");
+          +    return true;
+          +}
+          +
+          +static void nxpen_post(int kind, uint16_t x, uint16_t y, uint16_t pressure, int8_t tiltX, int8_t tiltY,
+          +                       int b1, int b2, int pressSerial, int32_t clicks)
+          +{
+          +    if (!gNxPenService || !__atomic_load_n(&gNxPenReady, __ATOMIC_RELAXED)) return;
+          +    NxEventExt nx;
+          +    memset(&nx, 0, sizeof(nx));
+          +    const uint64_t now = mach_absolute_time();
+          +    uint64_t ns = 0;
+          +    absolutetime_to_nanoseconds(now, &ns);
+          +    nx.payload.time = ns;
+          +    nx.payload.service_id = gNxPenService->getRegistryEntryID();
+          +
+          +    const bool isRight = (b1 != 0);
+          +    if (kind == NXP_KIND_ENTER || kind == NXP_KIND_LEAVE) {
+          +        nx.payload.type = NX_TABLETPROXIMITY;
+          +        nx.extension.flags = 0x1u; /* NX_EVENT_EXTENSION_LOCATION_INVALID */
+          +        nx.payload.data.proximity.vendorID = 0x17EFu;
+          +        nx.payload.data.proximity.tabletID = 0x5055u;
+          +        nx.payload.data.proximity.pointerID = 1u;
+          +        nx.payload.data.proximity.deviceID = 1u;
+          +        nx.payload.data.proximity.vendorPointerType = 0x0802u; /* general stylus */
+          +        nx.payload.data.proximity.pointerSerialNumber = 1u;
+          +        nx.payload.data.proximity.uniqueID = 1u;
+          +        nx.payload.data.proximity.capabilityMask = 0x0001u | 0x0002u | 0x0004u | 0x0040u | 0x0080u | 0x0100u | 0x0400u;
+          +        nx.payload.data.proximity.pointerType = 1u; /* NX_TABLET_POINTER_PEN */
+          +        nx.payload.data.proximity.enterProximity = (kind == NXP_KIND_ENTER) ? 1u : 0u;
+          +    } else {
+          +        NxTabletPointData point;
+          +        memset(&point, 0, sizeof(point));
+          +        point.x = (int32_t)x;
+          +        point.y = (int32_t)y;
+          +        point.buttons = (uint16_t)((kind == NXP_KIND_DOWN || kind == NXP_KIND_DRAG || kind == NXP_KIND_UP ? NXP_BTN_TIP : 0u) |
+          +                                   (b1 ? NXP_BTN_LOWER : 0u) | (b2 ? 0x4u : 0u));
+          +        point.pressure = (uint16_t)((uint32_t)pressure * 65535u / 4095u);
+          +        point.tilt.x = (int16_t)((int32_t)tiltX * 32767 / 60);
+          +        point.tilt.y = (int16_t)(-(int32_t)tiltY * 32767 / 60);
+          +        point.deviceID = 1u;
+          +
+          +        nx.payload.location.x = (int32_t)nx_unit_float_bits((uint32_t)x, 32000u);
+          +        nx.payload.location.y = (int32_t)nx_unit_float_bits((uint32_t)y, 20000u);
+          +        nx.extension.flags = 0x2u | 0x4u; /* LOCATION_TYPE_FLOAT | LOCATION_DEVICE_SCALED */
+          +        if (kind == NXP_KIND_DOWN || kind == NXP_KIND_UP) {
+          +            const bool press = (kind == NXP_KIND_DOWN);
+          +            nx.payload.type = isRight ? (press ? NX_RMOUSEDOWN : NX_RMOUSEUP) : (press ? NX_LMOUSEDOWN : NX_LMOUSEUP);
+          +            nx.payload.data.mouse.eventNum = (int16_t)pressSerial;
+          +            nx.payload.data.mouse.click = clicks > 0 ? clicks : 1;
+          +            nx.payload.data.mouse.pressure = (uint8_t)(point.pressure ? ((point.pressure >> 8) ? (point.pressure >> 8) : 1u) : 0u);
+          +            nx.payload.data.mouse.buttonNumber = isRight ? 1u : 0u;
+          +            nx.payload.data.mouse.subType = NXP_SUBTYPE_TABLET_POINT;
+          +            nx.payload.data.mouse.tablet.point = point;
+          +        } else {
+          +            nx.payload.type = (kind == NXP_KIND_MOVE) ? NX_MOUSEMOVED : (isRight ? NX_RMOUSEDRAGGED : NX_LMOUSEDRAGGED);
+          +            nx.payload.data.mouseMove.subType = NXP_SUBTYPE_TABLET_POINT;
+          +            nx.payload.data.mouseMove.tablet.point = point;
+          +        }
+          +    }
+          +
+          +    typedef void *(*MakeVDFn)(uint64_t, uint32_t, uint32_t, uint32_t, uint8_t *, uint32_t, uint32_t);
+          +    typedef void (*DispFn)(void *, void *, uint32_t);
+          +    const uintptr_t slide = kernel_slide();
+          +    MakeVDFn makeEv = reinterpret_cast<MakeVDFn>(ptrauth_sign_unauthenticated(
+          +        (void *)(kIohidVendorDefinedEventVA + slide), ptrauth_key_function_pointer, 0));
+          +    DispFn disp = reinterpret_cast<DispFn>(ptrauth_sign_unauthenticated(
+          +        (void *)(kIesDispatchEventVA + slide), ptrauth_key_function_pointer, 0));
+          +    void *ev = makeEv(now, 0xff00u, 0x17u, 0u, reinterpret_cast<uint8_t *>(&nx), (uint32_t)sizeof(nx), 0u);
+          +    if (ev) {
+          +        disp(gNxPenService, ev, 0u);
+          +        reinterpret_cast<OSObject *>(ev)->release();
+          +    }
+          +}
+          +
+          +struct NxPenTrack {
+          +    bool near, down, right, hasLast;
+          +    uint16_t press;
+          +    int32_t clicks;
+          +    uint64_t tapMs;
+          +    int32_t tapX, tapY;
+          +    uint16_t lastX, lastY, lastPr;
+          +    int8_t lastTx, lastTy;
+          +    int lastTip, lastB1, lastB2;
+          +};
+          +static NxPenTrack gNxPenTrack{};
+          +
+          +static void nx_pen_feed(const struct tb710fu_nvt_pen *pen)
+          +{
+          +    if (!pen) {
+          +        if (gNxPenTrack.near) {
+          +            if (gNxPenTrack.down) nxpen_post(NXP_KIND_UP, gNxPenTrack.lastX, gNxPenTrack.lastY, 0u,
+          +                                              gNxPenTrack.lastTx, gNxPenTrack.lastTy,
+          +                                              gNxPenTrack.right ? 1 : 0, 0, gNxPenTrack.press, gNxPenTrack.clicks);
+          +            nxpen_post(NXP_KIND_LEAVE, gNxPenTrack.lastX, gNxPenTrack.lastY, 0u, 0, 0, 0, 0,
+          +                       gNxPenTrack.press, 0);
+          +            memset(&gNxPenTrack, 0, sizeof(gNxPenTrack));
+          +        }
+          +        return;
+          +    }
+          +    const int tip = (pen->pressure > 0u) ? 1 : 0;
+          +    const int b1 = pen->btn1 ? 1 : 0;
+          +    const int b2 = pen->btn2 ? 1 : 0;
+          +    if (gNxPenTrack.hasLast && gNxPenTrack.near &&
+          +        gNxPenTrack.lastX == pen->x && gNxPenTrack.lastY == pen->y && gNxPenTrack.lastPr == pen->pressure &&
+          +        gNxPenTrack.lastTx == pen->tilt_x && gNxPenTrack.lastTy == pen->tilt_y &&
+          +        gNxPenTrack.lastTip == tip && gNxPenTrack.lastB1 == b1 && gNxPenTrack.lastB2 == b2) {
+          +        return;
+          +    }
+          +    const uint64_t nowMs = now_ns() / 1000000ULL;
+          +    if (!gNxPenTrack.near) {
+          +        gNxPenTrack.near = true;
+          +        gNxPenTrack.right = (b1 != 0);
+          +        nxpen_post(NXP_KIND_ENTER, pen->x, pen->y, 0u, pen->tilt_x, pen->tilt_y, b1, b2, gNxPenTrack.press, 0);
+          +        nxpen_post(NXP_KIND_MOVE, pen->x, pen->y, pen->pressure, pen->tilt_x, pen->tilt_y, b1, b2, gNxPenTrack.press, 0);
+          +    }
+          +    int32_t dx = (int32_t)pen->x - gNxPenTrack.tapX;
+          +    int32_t dy = (int32_t)pen->y - gNxPenTrack.tapY;
+          +    if (dx < 0) dx = -dx;
+          +    if (dy < 0) dy = -dy;
+          +    const bool beside = (dx <= 180 && dy <= 180);
+          +
+          +    int kind = NXP_KIND_MOVE;
+          +    if (gNxPenTrack.down) {
+          +        gNxPenTrack.down = (tip != 0);
+          +        if (!beside) gNxPenTrack.clicks = 0;
+          +        kind = tip ? NXP_KIND_DRAG : NXP_KIND_UP;
+          +    } else if (tip) {
+          +        gNxPenTrack.clicks = (gNxPenTrack.clicks > 0 && gNxPenTrack.right == (b1 != 0) &&
+          +                              nowMs >= gNxPenTrack.tapMs && (nowMs - gNxPenTrack.tapMs) < 500ULL && beside)
+          +                                 ? gNxPenTrack.clicks + 1 : 1;
+          +        gNxPenTrack.down = true;
+          +        gNxPenTrack.right = (b1 != 0);
+          +        gNxPenTrack.press = (uint16_t)(gNxPenTrack.press % 32767u + 1u);
+          +        gNxPenTrack.tapMs = nowMs;
+          +        gNxPenTrack.tapX = (int32_t)pen->x;
+          +        gNxPenTrack.tapY = (int32_t)pen->y;
+          +        kind = NXP_KIND_DOWN;
+          +    }
+          +    nxpen_post(kind, pen->x, pen->y, tip ? pen->pressure : 0u, pen->tilt_x, pen->tilt_y,
+          +               b1, b2, gNxPenTrack.press, gNxPenTrack.clicks);
+          +
+          +    gNxPenTrack.lastX = pen->x;
+          +    gNxPenTrack.lastY = pen->y;
+          +    gNxPenTrack.lastPr = pen->pressure;
+          +    gNxPenTrack.lastTx = pen->tilt_x;
+          +    gNxPenTrack.lastTy = pen->tilt_y;
+          +    gNxPenTrack.lastTip = tip;
+          +    gNxPenTrack.lastB1 = b1;
+          +    gNxPenTrack.lastB2 = b2;
+          +    gNxPenTrack.hasLast = true;
+          +}
+          +
+          +static bool nx_pen_active(void)
+          +{
+          +    return __atomic_load_n(&gNxPenReady, __ATOMIC_RELAXED) && gNxPenService != nullptr;
+          +}
+          +
+           void touch_loop(void)
+           {
+               unsigned frames = 0u;
+          @@ -2041,13 +2510,22 @@ void touch_loop(void)
+                   if (__atomic_load_n(&gPenEnabled, __ATOMIC_ACQUIRE)) {
+                       struct tb710fu_nvt_pen pen{};
+                       if (tb710fu_nvt_decode_pen(reportBuf, sizeof(reportBuf), &pen) == 1) {
+          -                pen_submit(1, pen.pressure > 0u, pen.btn1, pen.btn2,
+          -                           pen.x, pen.y, pen.pressure, pen.tilt_x, pen.tilt_y);
+          -                gPenActive = true;
+          +                if (nx_pen_active()) {
+          +                    nx_pen_feed(&pen);
+          +                } else {
+          +                    pen_submit(1, pen.pressure > 0u, pen.btn1, pen.btn2,
+          +                               pen.x, pen.y, pen.pressure, pen.tilt_x, pen.tilt_y);
+          +                    gPenActive = true;
+          +                }
+          +            } else if (nx_pen_active()) {
+          +                nx_pen_feed(nullptr);
+          +                gPenActive = false;
+                       } else if (gPenActive) {
+                           pen_submit(0, 0, 0, 0, 0u, 0u, 0u, 0, 0);
+                           gPenActive = false;
+                       }
+          +        } else if (nx_pen_active()) {
+          +            nx_pen_feed(nullptr);
+                   }
+                   if (count > 0) {
+                       const uint64_t contactTime = mach_absolute_time();
+          @@ -2258,18 +2736,21 @@ void touch_start(void)
+                   return;
+               }
+           
+          -    gPenDevice = create_hid_device("TB710FU Stylus", 0x0Du, 0x02u, 0x17EFu, 0x0007u,
+          -                                   gBuf->penVtable, kHidPen);
+          -    if (gPenDevice) {
+          -        if (start_hid_device(gPenDevice, "TB710FU Stylus")) {
+          -            gPenReport = IOBufferMemoryDescriptor::withCapacity(TB710FU_HID_PEN_BYTES, kIODirectionNone);
+          -            memset(gLastPen, 0, sizeof(gLastPen));
+          -            gPenReportSent = false;
+          -            gPenActive = false;
+          -            TB710FU_LOG("touch: stylus HID device ready (%p)\n", (void *)gPenDevice);
+          -        } else {
+          -            gPenDevice->release();
+          -            gPenDevice = nullptr;
+          +    if (!start_nx_pen_service()) {
+          +        TB710FU_LOG("touch: NX pen service unavailable, falling back to Stylus HID\n");
+          +        gPenDevice = create_hid_device("TB710FU Stylus", 0x0Du, 0x20u, 0x17EFu, 0x0007u,
+          +                                       gBuf->penVtable, kHidPen);
+          +        if (gPenDevice) {
+          +            if (start_hid_device(gPenDevice, "TB710FU Stylus")) {
+          +                gPenReport = IOBufferMemoryDescriptor::withCapacity(TB710FU_HID_PEN_BYTES, kIODirectionNone);
+          +                memset(gLastPen, 0, sizeof(gLastPen));
+          +                gPenReportSent = false;
+          +                gPenActive = false;
+          +                TB710FU_LOG("touch: stylus HID device ready (%p)\n", (void *)gPenDevice);
+          +            } else {
+          +                gPenDevice->release();
+          +                gPenDevice = nullptr;
+          +            }
+                   }
+               }
+           
+          diff --git a/b/package/Tb710fuInput/Tb710fuNxPenSlots.h b/package/Tb710fuInput/Tb710fuNxPenSlots.h
+          new file mode 100644
+          index 0000000..5c39567
+          --- /dev/null
+          +++ b/package/Tb710fuInput/Tb710fuNxPenSlots.h
+          @@ -0,0 +1,44 @@
+          +/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+          +/* GENERATED: IOHIDEventService (26C5035r, 326 slots) ptrauth slot diversities.
+          + * Cross-verified against device prelinked kernel.macho (sha256 78895bb9...):
+          + * __ZTV17IOHIDEventService = 0xfffffff0085f52b0, C2 = 0xfffffff00ab54290,
+          + * gMetaClass = 0xfffffff00cc24c28, instance size 0xc8. */
+          +#ifndef TB710FU_NX_PEN_SLOTS_H
+          +#define TB710FU_NX_PEN_SLOTS_H
+          +
+          +#include <stdint.h>
+          +
+          +#define TB710FU_IES_VTABLE_SLOTS 326u
+          +
+          +static const uint16_t tb710fu_ies_slot_diversity[TB710FU_IES_VTABLE_SLOTS] = {
+          +    0x3771u, 0x56b7u, 0xbaa2u, 0x3607u, 0x2e4au, 0x3a87u, 0x89a9u, 0xfffcu, 0xfc74u, 0x5635u, 0xbe60u, 0x32e5u,
+          +    0x9209u, 0xb518u, 0x565fu, 0xab6du, 0x8ee2u, 0x46e9u, 0xe986u, 0x7ec6u, 0xb1d4u, 0x4a6au, 0xedc5u, 0x0112u,
+          +    0xb5b6u, 0x2429u, 0x69d8u, 0x682cu, 0x7886u, 0x1f38u, 0x3b4bu, 0xb785u, 0xe3f2u, 0x5a9bu, 0xfb88u, 0x9439u,
+          +    0x69d2u, 0x3c13u, 0x7d04u, 0x5c68u, 0x6a10u, 0x7a2au, 0xaf75u, 0x137eu, 0x0655u, 0xb634u, 0xd8c1u, 0xf903u,
+          +    0x7094u, 0x29d3u, 0x8344u, 0x4e01u, 0x0103u, 0x2aafu, 0xaa49u, 0x93adu, 0x1fd6u, 0xeab2u, 0x1e42u, 0xd6dfu,
+          +    0x8d1bu, 0xfaa7u, 0x9bb1u, 0x6307u, 0xf467u, 0x4f9eu, 0xca63u, 0xb616u, 0xfc65u, 0xcd21u, 0xaeb2u, 0xb713u,
+          +    0xa726u, 0x1e4bu, 0x8cadu, 0x6e18u, 0x7974u, 0x43aau, 0x12e9u, 0x4578u, 0x4275u, 0xff53u, 0x1814u, 0x122eu,
+          +    0x13f6u, 0x1d35u, 0xacb1u, 0x7eb0u, 0x1262u, 0x82ebu, 0x164eu, 0x37a5u, 0xb659u, 0x6c51u, 0xa20fu, 0xb3b6u,
+          +    0x6bcbu, 0x5a20u, 0x5062u, 0x00d7u, 0x7c85u, 0x8a26u, 0x3539u, 0x688bu, 0x1e60u, 0x1955u, 0x0689u, 0xc256u,
+          +    0xa383u, 0xf021u, 0x1f0au, 0xb4bbu, 0x8ffcu, 0xb5b9u, 0x8764u, 0x5d96u, 0x80d9u, 0x0c9cu, 0x5d0au, 0xcbccu,
+          +    0x617du, 0x848au, 0x2312u, 0x3540u, 0xc257u, 0x3025u, 0x9fc2u, 0x5038u, 0xc666u, 0x6cc3u, 0x550cu, 0xa19au,
+          +    0xa51bu, 0x4577u, 0x573cu, 0x1a4eu, 0x6c3du, 0xb049u, 0xc4b2u, 0xa40cu, 0x2275u, 0xb5aeu, 0xa7deu, 0xae96u,
+          +    0xc369u, 0x4963u, 0x0a6cu, 0xe6f4u, 0x728eu, 0x694fu, 0x70deu, 0x14c3u, 0x5672u, 0xb7e1u, 0x227du, 0xabfeu,
+          +    0x6ceau, 0xd052u, 0x7594u, 0xc960u, 0xbb00u, 0x84cfu, 0xf137u, 0x7c4eu, 0xb8b1u, 0xdfbau, 0x56a1u, 0xa315u,
+          +    0x851du, 0xa2f8u, 0xce49u, 0x11d5u, 0xe617u, 0x9643u, 0x63aeu, 0x1096u, 0x8cf3u, 0x13a6u, 0x5fa0u, 0x42b6u,
+          +    0x15d7u, 0x721du, 0x51f7u, 0x0bd5u, 0x18ecu, 0x8603u, 0xcf30u, 0xc90du, 0x7d59u, 0x4897u, 0x3c68u, 0xb085u,
+          +    0x4529u, 0x639fu, 0xccfbu, 0x55ebu, 0xe933u, 0xaec3u, 0x5ec5u, 0x5219u, 0xc6b2u, 0x8a43u, 0x4a20u, 0xd9f2u,
+          +    0x981au, 0xa27fu, 0xc4f9u, 0x6b87u, 0x60a1u, 0x7e78u, 0x36aau, 0x86efu, 0x9be9u, 0x7318u, 0x93b7u, 0x638eu,
+          +    0x61a6u, 0x9175u, 0x136bu, 0xdb58u, 0x4a31u, 0x0988u, 0x5393u, 0xabe0u, 0x0ad9u, 0x6c99u, 0xd52du, 0xe213u,
+          +    0x308fu, 0xd78du, 0x3a1du, 0xa390u, 0x240bu, 0x1b89u, 0x8d3cu, 0x2652u, 0x7f14u, 0x0759u, 0x63c4u, 0x800fu,
+          +    0x9cc2u, 0x02acu, 0x785fu, 0xcc6bu, 0x82cdu, 0x808eu, 0x37ceu, 0xa4c7u, 0xe8deu, 0xa343u, 0x4bc0u, 0xf8a6u,
+          +    0xac7fu, 0x7974u, 0xea1bu, 0x4b35u, 0x9eb4u, 0x595au, 0x5b2bu, 0x699eu, 0x2b52u, 0xf40eu, 0x0ddbu, 0x0f88u,
+          +    0x8700u, 0x36c3u, 0x058eu, 0xf16eu, 0x3a71u, 0xda1eu, 0x10b6u, 0x8654u, 0x96c3u, 0x4cb5u, 0x19b8u, 0x6518u,
+          +    0x5717u, 0xd2bfu, 0x09fau, 0xad91u, 0xd335u, 0x4902u, 0xae57u, 0xaad9u, 0x5299u, 0xe604u, 0x8660u, 0x0189u,
+          +    0xc3deu, 0x41f6u, 0x5c1eu, 0xb54eu, 0xef25u, 0x4bddu, 0xefa8u, 0x9835u, 0xae71u, 0x67cfu, 0xa85eu, 0x7b4fu,
+          +    0x4abbu, 0xc0d0u, 0x1134u, 0x7ecau, 0xf128u, 0xc748u, 0xa49au, 0xde1du, 0x90bau, 0xea29u, 0xce88u, 0xc62du,
+          +    0x0078u, 0x0dceu, 0x454bu, 0xc58bu, 0xe23bu, 0x2684u, 0xcca1u, 0xfe11u, 0x69fcu, 0xaacau, 0x6518u, 0x647du,
+          +    0xcab2u, 0x97b4u
+          +};
+          +
+          +#endif
+          diff --git a/package/Tb710fuIris/Tb710fuIrisInputs.h b/package/Tb710fuIris/Tb710fuIrisInputs.h
+          index dab5735..fcd733c 100755
+          --- a/package/Tb710fuIris/Tb710fuIrisInputs.h
+          +++ b/package/Tb710fuIris/Tb710fuIrisInputs.h
+          @@ -3,10 +3,10 @@
+           
+           #define TB710FU_IRIS_VFS_PATH "/private/var/firmware/qcom/sm8650/xiaoxin/gt/vpu33_4v.mbn"
+           #define TB710FU_IRIS_SHA256 { \
+          -    0x8e, 0x15, 0x61, 0x0b, 0x19, 0xad, 0xf2, 0xcf, \
+          -    0xd7, 0x19, 0x40, 0x32, 0xad, 0x8f, 0x64, 0x36, \
+          -    0x6b, 0x1a, 0xf3, 0xae, 0x64, 0xc5, 0x14, 0xd3, \
+          -    0x5a, 0x6d, 0x32, 0x1c, 0x04, 0x8b, 0xe5, 0xc6  \
+          +    0x55, 0xa6, 0x09, 0xc9, 0x82, 0xd0, 0xc9, 0xda, \
+          +    0x20, 0x66, 0xad, 0x38, 0xe8, 0xbf, 0x85, 0x8e, \
+          +    0xa4, 0x8e, 0xe8, 0x0d, 0x3c, 0x3f, 0x4a, 0x63, \
+          +    0xbd, 0xb7, 0x76, 0x88, 0x3f, 0x2d, 0x9f, 0x7f  \
+           }
+           
+           #define TB710FU_IRIS_FILE_BYTES    2339528u
+          diff --git a/package/Tb710fuPower/Tb710fuBattery.cpp b/package/Tb710fuPower/Tb710fuBattery.cpp
+          index ee51b95..3828e10 100755
+          --- a/package/Tb710fuPower/Tb710fuBattery.cpp
+          +++ b/package/Tb710fuPower/Tb710fuBattery.cpp
+          @@ -25,6 +25,8 @@
+           #include <libkern/c++/OSBoolean.h>
+           #include <libkern/c++/OSDictionary.h>
+           #include <libkern/c++/OSNumber.h>
+          +#include <libkern/c++/OSArray.h>
+          +#include <libkern/c++/OSString.h>
+           #include <libkern/c++/OSSymbol.h>
+           #include <pexpert/device_tree.h>
+           #include <pexpert/pexpert.h>
+          @@ -99,6 +101,16 @@ void survey()
+           }
+           }
+           
+          +class AppleSmartBatteryPack : public IOService {
+          +    OSDeclareDefaultStructors(AppleSmartBatteryPack)
+          +};
+          +OSDefineMetaClassAndStructors(AppleSmartBatteryPack, IOService)
+          +
+          +class AppleSmartBatteryBank : public IOService {
+          +    OSDeclareDefaultStructors(AppleSmartBatteryBank)
+          +};
+          +OSDefineMetaClassAndStructors(AppleSmartBatteryBank, IOService)
+          +
+           class Tb710fuBattery : public IOPMPowerSource {
+               OSDeclareDefaultStructors(Tb710fuBattery)
+               IOWorkLoop *loop = nullptr;
+          @@ -117,6 +129,8 @@ class Tb710fuBattery : public IOPMPowerSource {
+               uint32_t ucsiPending = 0;
+               bool ucsiEnabled = true;
+               uint32_t sdpLimit = 0;
+          +    IOService *packChild = nullptr;
+          +    IOService *bankChild = nullptr;
+               Tb710fuPowerLink *link = nullptr;
+           
+               static void linkState(void *context, int up) {
+          @@ -229,6 +243,24 @@ class Tb710fuBattery : public IOPMPowerSource {
+                   if (symbol) setPSProperty(symbol, value ? kOSBooleanTrue : kOSBooleanFalse);
+                   OSSafeReleaseNULL(symbol);
+               }
+          +    void textProp(const char *key, const char *value) {
+          +        OSString *s = OSString::withCString(value);
+          +        if (s) objectProp(key, s);
+          +        OSSafeReleaseNULL(s);
+          +    }
+          +    void objectProp(const char *key, OSObject *value) {
+          +        const OSSymbol *symbol = OSSymbol::withCString(key);
+          +        if (symbol && value) setPSProperty(symbol, value);
+          +        OSSafeReleaseNULL(symbol);
+          +    }
+          +    static void dnum32(OSDictionary *d, const char *k, uint32_t v) {
+          +        OSNumber *n = OSNumber::withNumber((unsigned long long)v, 32);
+          +        if (n) { d->setObject(k, n); n->release(); }
+          +    }
+          +    static void dnum64(OSDictionary *d, const char *k, int64_t v) {
+          +        OSNumber *n = OSNumber::withNumber((unsigned long long)(int64_t)v, 64);
+          +        if (n) { d->setObject(k, n); n->release(); }
+          +    }
+               void recordRaw() {
+                   static const int fields[7] = {BmCapacity, BmGauge1Remaining, BmGauge1Full, BmGauge2Remaining, BmGauge2Full, BmTemperature, BmCurrent};
+                   for (unsigned i = 0; i < 7; ++i) native_battery_raw[i] = (bm.valid >> fields[i]) & 1 ? bm.value[fields[i]] : -999999;
+          @@ -276,7 +308,14 @@ class Tb710fuBattery : public IOPMPowerSource {
+                   if (s.full_mah > 0) {number("AppleRawMaxCapacity", s.full_mah); number("NominalChargeCapacity", s.full_mah);}
+                   if (s.design_mah > 0) number("DesignCapacity", s.design_mah);
+                   if (s.ctrl_limit_ua > 0) number("ChargeControlLimit", s.ctrl_limit_ua / 1000);
+          -        OSDictionary *adapter = OSDictionary::withCapacity(5);
+          +        uint32_t adapterWatts = 0u;
+          +        if (s.external) {
+          +            const uint64_t limUa = s.usb_max_ua > 0 ? (uint64_t)s.usb_max_ua : (uint64_t)(s.usb_limit_ua > 0 ? s.usb_limit_ua : 0);
+          +            const uint64_t mv = s.adapter_mv > 0 ? (uint64_t)s.adapter_mv : 5000ULL;
+          +            if (limUa > 0u) adapterWatts = (uint32_t)((limUa * mv + 500000000ULL) / 1000000000ULL);
+          +        }
+          +        setAdapterInfo((long)(s.external ? (adapterWatts > 0u ? adapterWatts : 1u) : 0u));
+          +        OSDictionary *adapter = OSDictionary::withCapacity(6);
+                   if (adapter) {
+                       // The same family mapping sheng verified: the USB family's error space, 0xe0004000 + n.
+                       uint32_t family = 0xe0004007u;  // unknown
+          @@ -293,15 +332,107 @@ class Tb710fuBattery : public IOPMPowerSource {
+                       if (s.external) {
+                           // Instantaneous input draw cannot establish the adapter's rated wattage.
+                           OSNumber *mv = OSNumber::withNumber((unsigned long long)s.adapter_mv, 32),
+          -                         *ma = OSNumber::withNumber((unsigned long long)(s.usb_max_ua > 0 ? s.usb_max_ua / 1000 : s.adapter_ma), 32);
+          +                         *ma = OSNumber::withNumber((unsigned long long)(s.usb_max_ua > 0 ? s.usb_max_ua / 1000 : s.adapter_ma), 32),
+          +                         *w = OSNumber::withNumber((unsigned long long)(adapterWatts > 0u ? adapterWatts : 1u), 32);
+                           if (mv) {adapter->setObject(kIOPMPSAdapterDetailsVoltage, mv); mv->release();}
+                           if (ma) {adapter->setObject(kIOPMPSAdapterDetailsAmperageKey, ma); ma->release();}
+          +                if (w) {adapter->setObject(kIOPMPSAdapterDetailsWattsKey, w); w->release();}
+                       }
+                       const OSSymbol *key = OSSymbol::withCString(kIOPMPSAdapterDetailsKey);
+                       if (key) setPSProperty(key, adapter);
+                       OSSafeReleaseNULL(key);
+          +            if (OSArray *rawList = OSArray::withCapacity(s.external ? 1 : 0)) {
+          +                if (s.external) rawList->setObject(adapter);
+          +                objectProp("AppleRawAdapterDetails", rawList);
+          +                rawList->release();
+          +            }
+                       adapter->release();
+                   }
+          +        if (s.external_known) flag("AppleRawExternalConnected", s.external);
+          +        flag("built-in", true);
+          +        flag("TelemetryValid", s.battery_power_valid);
+          +        textProp("DeviceName", "TB710FU Battery");
+          +        textProp("Manufacturer", "Lenovo");
+          +        number("AvgTimeToEmpty", s.time_to_empty_min >= 0 ? s.time_to_empty_min : 65535);
+          +        number("AvgTimeToFull", s.time_to_full_min >= 0 ? s.time_to_full_min : 65535);
+          +        int mcp = 0;
+          +        if (s.full_mah > 0 && s.design_mah > 0) {
+          +            int64_t calc = ((int64_t)s.full_mah * 100 + s.design_mah / 2) / s.design_mah;
+          +            if (calc < 1) calc = 1;
+          +            if (calc > 100) calc = 100;
+          +            mcp = (int)calc;
+          +        }
+          +        if (mcp > 0) number("MaximumCapacityPercent", mcp);
+          +        textProp("BatteryHealth", mcp >= 80 ? "Good" : "Check Battery");
+          +        number("PermanentFailureStatus", 0);
+          +
+          +        if (OSDictionary *cdata = OSDictionary::withCapacity(3)) {
+          +            dnum32(cdata, "IsCharging", s.charging ? 1u : 0u);
+          +            dnum32(cdata, "NotChargingReason", (!s.external || s.charging) ? 0u : 1u);
+          +            dnum32(cdata, "SlowChargingReason", 0u);
+          +            objectProp("ChargerData", cdata);
+          +            cdata->release();
+          +        }
+          +        if (OSDictionary *tdata = OSDictionary::withCapacity(5)) {
+          +            if (s.battery_power_valid) {
+          +                dnum64(tdata, "BatteryPower", ((int64_t)s.voltage_mv * (int64_t)s.current_ma) / 1000);
+          +            }
+          +            if (s.usb_power_valid) {
+          +                dnum64(tdata, "SystemVoltageIn", s.adapter_mv);
+          +                dnum64(tdata, "SystemCurrentIn", s.adapter_ma);
+          +                dnum64(tdata, "SystemPowerIn", ((int64_t)s.adapter_mv * (int64_t)s.adapter_ma) / 1000);
+          +            }
+          +            objectProp("PowerTelemetryData", tdata);
+          +            tdata->release();
+          +        }
+          +        clock_sec_t nowSec;
+          +        clock_usec_t nowUsec;
+          +        clock_get_calendar_microtime(&nowSec, &nowUsec);
+          +        (void)nowUsec;
+          +        if (nowSec > 0) number("UpdateTime", (int64_t)nowSec);
+          +
+          +        if (OSDictionary *bdata = OSDictionary::withCapacity(17)) {
+          +            dnum32(bdata, "Temperature", (uint32_t)(s.temperature_valid ? s.temperature : 0));
+          +            dnum32(bdata, "Voltage", (uint32_t)(s.voltage_mv > 0 ? s.voltage_mv : 0));
+          +            dnum32(bdata, "StateOfCharge", (uint32_t)s.percent);
+          +            dnum32(bdata, "DesignCapacity", (uint32_t)(s.design_mah > 0 ? s.design_mah : 0));
+          +            dnum32(bdata, "FullChargeCapacity", (uint32_t)(s.full_mah > 0 ? s.full_mah : 0));
+          +            dnum32(bdata, "MaxCapacity", (uint32_t)(s.full_mah > 0 ? s.full_mah : 0));
+          +            dnum32(bdata, "RemainingCapacity", (uint32_t)(s.raw_mah > 0 ? s.raw_mah : 0));
+          +            dnum32(bdata, "NominalChargeCapacity", (uint32_t)(s.full_mah > 0 ? s.full_mah : 0));
+          +            dnum32(bdata, "AppleRawCurrentCapacity", (uint32_t)(s.raw_mah > 0 ? s.raw_mah : 0));
+          +            dnum32(bdata, "AppleRawMaxCapacity", (uint32_t)(s.full_mah > 0 ? s.full_mah : 0));
+          +            dnum32(bdata, "AvgTimeToEmpty", (uint32_t)(s.time_to_empty_min >= 0 ? s.time_to_empty_min : 65535));
+          +            dnum64(bdata, "AverageCurrent", s.current_ma);
+          +            dnum64(bdata, "InstantAmperage", s.current_ma);
+          +            dnum32(bdata, "FullyCharged", s.fully_charged ? 1u : 0u);
+          +            dnum32(bdata, "CycleCount", (uint32_t)(s.cycles > 0 ? s.cycles : 0));
+          +            dnum32(bdata, "PermanentFailureStatus", 0u);
+          +            objectProp("BatteryData", bdata);
+          +            if (packChild && bankChild) {
+          +                packChild->setProperty("BatteryData", bdata);
+          +                bankChild->setProperty("BatteryData", bdata);
+          +            } else {
+          +                AppleSmartBatteryPack *candidate = OSTypeAlloc(AppleSmartBatteryPack);
+          +                AppleSmartBatteryBank *child = OSTypeAlloc(AppleSmartBatteryBank);
+          +                if (candidate && candidate->init() && child && child->init() &&
+          +                    candidate->setProperty("ID", (uint64_t)0, 32) &&
+          +                    candidate->setProperty("BankCount", (uint64_t)1, 32) &&
+          +                    candidate->setProperty("BatteryData", bdata) &&
+          +                    child->setProperty("ID", (uint64_t)0, 32) &&
+          +                    child->setProperty("BatteryData", bdata) &&
+          +                    child->attach(candidate) && candidate->attach(this)) {
+          +                    packChild = candidate;
+          +                    bankChild = child;
+          +                    candidate->registerService(kIOServiceSynchronous);
+          +                    child->registerService(kIOServiceSynchronous);
+          +                } else {
+          +                    OSSafeReleaseNULL(child);
+          +                    OSSafeReleaseNULL(candidate);
+          +                }
+          +            }
+          +            bdata->release();
+          +        }
+                   native_battery_stats[1] = s.percent; native_battery_stats[2] = s.voltage_mv; native_battery_stats[3] = s.current_ma;
+                   native_battery_stats[4] = s.temperature;
+                   native_battery_stats[5] = s.present | s.external << 1 | s.charging << 2 | s.fully_charged << 3 | bm.enabled << 4;
+          LXY_PATCH_EOF
+          sha256sum /tmp/lxy-pen-battery.patch
+          git apply --check /tmp/lxy-pen-battery.patch
+          git apply /tmp/lxy-pen-battery.patch
+          git status --short
           git -C .work/UniXNU submodule update --init --depth 1 -- kits/XnuPrelink kits/VerifiedRoot drivers/VirtioMmioBlock drivers/RamBlock drivers/AppleKeyStoreState drivers/SoftwareAES drivers/GopFramebuffer drivers/Adreno740 drivers/AdrenoMetal kits/ArmSmmu4K kits/AdrenoFirmware kits/AdrenoPM4
           revision=$(python3 -c 'import json; print(json.load(open("upstream.lock.json"))["xnu_prelink"]["commit"])')
           git -C .work/UniXNU/kits/XnuPrelink fetch --unshallow origin main || true
@@ -167,21 +1006,30 @@ jobs:
           git -C .work/UniXNU update-index --cacheinfo "160000,$revision,kits/XnuPrelink"
           python3 tools/ci_kernel.py native
           python3 tools/ci_kernel.py prelink
+          work=$(cat .work/resolved-work.txt)
+          python3 .work/UniXNU/drivers/DarwinBoot/Test/test-kernel-parser.py "$work/kernel/kernel.macho"
           python3 - <<'PY'
           import hashlib, lzma, pathlib, struct, json, os
           root = pathlib.Path.cwd()
           work = pathlib.Path((root / '.work/resolved-work.txt').read_text().strip())
           data = (work / 'kernel/kernel.macho').read_bytes()
+          assert data[:4] == b'\xcf\xfa\xed\xfe', 'bad Mach-O magic'
+          assert b'nxpen: IOHIDEventService NXEventExt pen service started' in data, 'NX pen marker missing in built kernel'
+          assert bytes.fromhex('55a609c982d0c9da2066ad38e8bf858ea48ee80d3c3f4a63bdb776883f2d9f7f') in data, 'new Iris hash missing'
+          assert bytes.fromhex('8e15610b19adf2cfd7194032ad8f64366b1af3ae64c514d35a6d321c048be5c6') not in data, 'old Iris hash still present'
           packed = bytearray(lzma.compress(data, format=lzma.FORMAT_ALONE, preset=4))
           struct.pack_into('<Q', packed, 5, len(data))
+          assert lzma.decompress(bytes(packed)) == bytes(data), 'lzma roundtrip mismatch'
           out = root / '.work/lxy-mac-dist'
           out.mkdir(parents=True, exist_ok=True)
           (out / 'kernel.macho.lzma').write_bytes(packed)
           (out / 'kernel-meta.json').write_text(json.dumps({
               'device_ref': os.environ['DEV_REF'],
+              'pen_nx_battery_patch': True,
               'raw_bytes': len(data), 'raw_sha256': hashlib.sha256(data).hexdigest(),
               'lzma_bytes': len(packed), 'lzma_sha256': hashlib.sha256(packed).hexdigest(),
-          }, indent=2))
+          }, indent=2) + '\n')
+          print('PATCHED_KERNEL_PACK_OK', len(data), len(packed))
           PY
       - name: Kernel - upload release assets
         if: steps.cfg.outputs.kind == 'kernel'
