@@ -1,4 +1,5 @@
 name: lxy-mac standard build
+# penbat trigger (kernel)
 on:
   push:
     branches: [main]
