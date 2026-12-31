@@ -1,0 +1,49 @@
+name: lxy-opd-tool build
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/lxy-opd-tool.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: lxy-opd-tool-build
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - name: Check out upstream dev source for tool build
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: limingerf/UniXNU-tb710fu
+          ref: e01cf3238c07667e787076ddef0003d0e966c8af
+          persist-credentials: false
+      - name: Build OPDTouchControl.app (arm64 SwiftUI)
+        env:
+          OPD_CODESIGN_ID: "-"
+          OPD_TEST_CONTROL_WINDOW: "0"
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          uname -a
+          ls -d /Applications/Xcode*.app || true
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+          bash tools/tb710fu-touch-suite/OPDTouchControl/build_and_install.sh "$RUNNER_TEMP/opd-out"
+          APP="$RUNNER_TEMP/opd-out/OPDTouchControl.app"
+          test -x "$APP/Contents/MacOS/OPDTouchControl"
+          codesign --verify --strict "$APP"
+          file "$APP/Contents/MacOS/OPDTouchControl"
+          ditto -c -k --keepParent "$APP" "$RUNNER_TEMP/OPDTouchControl-dev-e01cf323.zip"
+          ls -lh "$RUNNER_TEMP/OPDTouchControl-dev-e01cf323.zip"
+          gh release view lxy-opd-tool-v1 --repo ${{ github.repository }} >/dev/null 2>&1 || gh release create lxy-opd-tool-v1 --repo ${{ github.repository }} --title "OPDTouchControl (dev e01cf323)" --notes "Built from limingerf/UniXNU-tb710fu dev e01cf323 via lxy-opd-tool.yml" --target ${{ github.sha }}
+          gh release upload lxy-opd-tool-v1 --repo ${{ github.repository }} "$RUNNER_TEMP/OPDTouchControl-dev-e01cf323.zip" --clobber
